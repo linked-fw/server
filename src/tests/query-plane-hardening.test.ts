@@ -287,6 +287,28 @@ describe('client-chosen ids', () => {
   });
 });
 
+describe('deletes that keep incoming links', () => {
+  let ds: CapturingSparql;
+  beforeEach(() => {
+    ds = new CapturingSparql();
+    LinkedStorage.setDefaultDataset(ds as any);
+  });
+  const Person = RpcPerson as any;
+
+  it('refuses keepIncoming: true from a client, on /call and /api', async () => {
+    const base = await listen(makeLinkedServer());
+    const del = Person.delete('http://ex/p1').toJSON();
+    const keep = { ...del, keepIncoming: true };
+    expect((await call(base, '@_linked/server', 'deleteQuery', [keep], ME)).status).toBe(400);
+    expect((await post(`${base}/api/delete`, { query: keep }, ME)).status).toBe(400);
+    expect(ds.updates()).toHaveLength(0);
+    // a plain delete, and keepIncoming: false, still run
+    expect((await call(base, '@_linked/server', 'deleteQuery', [del], ME)).status).toBe(200);
+    expect((await post(`${base}/api/delete`, { query: { ...del, keepIncoming: false } }, ME)).status).toBe(200);
+    expect(ds.updates()).toHaveLength(2);
+  });
+});
+
 describe('mutations need a session', () => {
   let ds: CapturingSparql;
   beforeEach(() => {

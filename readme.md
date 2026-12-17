@@ -360,6 +360,10 @@ semantics are under [Error semantics](#error-semantics). `token` is ignored.
 - The server's `readQuery` checks a read under the access rule of its kind, read from the body
   before it is decoded: a select and a count under `select`, an ask under `ask`. A triples or terms
   read, a graph query and a write posted to it answer 400.
+- `deleteQuery` and `/api/delete` refuse a delete with `keepIncoming: true` (400): only backend
+  code, passing a live builder, may keep the links to a deleted node. So an app whose store is a
+  `RemoteDataset` leaves its shape-graph writing to the host (`LINKED_GRAPH_WRITER=host`), since
+  core's shape-sync cleanup sends that delete.
 - **The user's token.** When the query is made while a signed-in user's HTTP request is being
   answered (the call context is `http`), the post asks the hook on
   `globalThis[Symbol.for('@_linked/auth:userTokenHeaders')]` (exported as
