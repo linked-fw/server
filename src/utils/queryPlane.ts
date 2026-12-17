@@ -137,6 +137,9 @@ export async function resolveQueryCatalog(query: unknown): Promise<ShapeCatalog 
  * The result is what the store runs, so the access check and the store see
  * the same query. A body that is not a query answers 400.
  *
+ * So does a delete with `keepIncoming: true` (core's `refuseKeepIncoming`): it leaves links to a
+ * deleted node in place, which only backend code may do, by passing a live builder.
+ *
  * A query-context reference (`{"@ctx": "user"}`) also answers 400. Core
  * resolves one at lowering time against a process-wide context map, which on a
  * server holds whatever some code last set there, not the caller's identity,
@@ -157,8 +160,13 @@ export function toQueryBuilder(query: unknown, catalog?: ShapeCatalog): any {
       'Query context references (@ctx) are not accepted by the generic query endpoints'
     );
   }
+  // Said plainly here; `refuseKeepIncoming` below still refuses any form this misses.
+  const body = query as { op?: unknown; keepIncoming?: unknown } | null;
+  if (body?.op === 'delete' && body.keepIncoming === true) {
+    throw new ServerCallError(400, 'keepIncoming is not accepted by the generic query endpoints');
+  }
   try {
-    const builder = fromJSON(query as any, { catalog });
+    const builder = fromJSON(query as any, { catalog, refuseKeepIncoming: true });
     if (!builder || typeof builder !== 'object') throw new Error('not a query');
     return builder;
   } catch {
