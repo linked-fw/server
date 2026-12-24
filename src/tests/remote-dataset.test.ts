@@ -121,7 +121,7 @@ describe('RemoteDataset config', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toMatch(/\/call\/@_linked\/server\/ping$/);
     expect(JSON.stringify(calls[0].init.headers)).not.toContain(TOKEN);
-    expect(store.supports).toEqual(['ask', 'transactions']);
+    expect(store.supports).toEqual(['ask', 'groupBy', 'min', 'max', 'transactions']);
     expect(store.info).toBeUndefined();
   });
 
@@ -129,7 +129,7 @@ describe('RemoteDataset config', () => {
     stubFetch(() => jsonResponse(500, { error: 'boom' }));
     const store = new RemoteDataset({});
     await expect(store.init()).resolves.toBeUndefined();
-    expect(store.supports).toEqual(['ask']);
+    expect(store.supports).toEqual(['ask', 'groupBy', 'min', 'max']);
   });
 
   it('without a url, queries go through Server.call and ignore the token', async () => {
