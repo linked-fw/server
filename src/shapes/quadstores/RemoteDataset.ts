@@ -1,5 +1,6 @@
 import { packageName } from '../../package.js';
 import { brandLinkedError } from '@_linked/core/utils/linkedError';
+import { JSONParser } from '@_linked/server-utils/utils/JSONParser';
 import { Server } from '@_linked/server-utils/utils/Server';
 import type { CallContext } from '@_linked/server-utils/utils/CallContext';
 import type { IDataset } from '@_linked/core/interfaces/IDataset';
@@ -130,7 +131,8 @@ async function userTokenHeadersFor(url: string): Promise<Record<string, string> 
 
 /**
  * A failed call to the data server at `url`. `status` is the HTTP status (0 when no HTTP
- * answer came back); `code` is the error body's `code` when the server sent one.
+ * answer came back); `code` and `detail` are the error body's `code` and `error` when the server
+ * sent them.
  */
 export class RemoteDatasetError extends Error {
   /** The data server base url ('' when the configured url is empty). */
@@ -139,19 +141,23 @@ export class RemoteDatasetError extends Error {
   readonly status: number;
   /** The error body's `code`, when the server sent one. */
   readonly code?: string;
+  /** The error body's own message (`error`), without this store's url that `message` names. */
+  readonly detail?: string;
 
-  constructor(message: string, url: string, status: number, code?: string) {
+  constructor(message: string, url: string, status: number, code?: string, detail?: string) {
     super(message);
     this.name = new.target.name;
     this.url = url;
     this.status = status;
     if (code !== undefined) this.code = code;
+    if (detail !== undefined) this.detail = detail;
   }
 }
 
 /**
- * Nothing at `url` speaks the query wire: no HTTP answer, an empty url, or (on `ping`) an
- * answer that is not the server's. A boot that gets this should stop.
+ * Nothing at `url` speaks the query wire: no HTTP answer, one that broke off before its body
+ * ended, an empty url, or (on `ping`) an answer that is not the server's. A boot that gets this
+ * should stop. A write that ends in this may have been carried out: only a read tells.
  */
 export class RemoteDatasetUnreachableError extends RemoteDatasetError {}
 
@@ -183,12 +189,19 @@ type Method =
   | 'commit'
   | 'rollback';
 
+/**
+ * The code (with status 501) of a query that needs a feature (`groupBy`, `min`, `max`) the store
+ * behind the data server does not declare in `supports`.
+ */
+export const UNSUPPORTED_QUERY_FEATURE = 'unsupported-query-feature';
+
 /** The refusal codes a data server sends back for a graph query (`{error, code}`). */
 const GRAPH_REFUSAL_CODES: ReadonlySet<string> = new Set<GraphQueryErrorCode>([
   'unsupported-query-kind',
   'graph-not-registered',
   'graph-name-read-only',
   'graph-exists',
+  'graph-not-routed',
 ]);
 
 /**
@@ -218,6 +231,9 @@ const REGISTRY_EXPANDED: ReadonlyMap<string, string> = new Map([
   [graphs.allOntologies, OntologyGraph.targetClass.id],
   [graphs.allShapes, ShapesGraph.targetClass.id],
 ]);
+
+/** The features every query may use, whatever the server's stores hold (see `supports`). */
+const SENT_FEATURES: readonly QueryFeature[] = Object.freeze(['ask', 'groupBy', 'min', 'max'] as const);
 
 let nextRegistryKey = 0;
 
@@ -303,13 +319,15 @@ export class RemoteDataset implements IDataset {
   }
 
   /**
-   * `'ask'` (the server answers an ask itself), plus `'transactions'` once the server's `ping`
-   * listed them. The select features (grouping, min/max) are not declared, so core refuses such a
-   * select before it is sent; nor are `'triples'` and `'triplesTerms'`, which the server's
-   * `readQuery` does not answer.
+   * What the server is sent: asks, grouped selects, and min and max, always. Whether the store
+   * behind it can run such a query, that server checks on the store the query routes to; it refuses
+   * one it cannot with {@link UNSUPPORTED_QUERY_FEATURE}, never by leaving the feature out.
+   * `'transactions'` only once the server's `ping` listed them. Not `'triples'`, `'triplesTerms'`
+   * and `'shapelessDelete'`: the server has no access rule for a query without a shape, and answers
+   * none.
    */
   get supports(): readonly QueryFeature[] {
-    return this.serverHoldsTransactions ? ['ask', 'transactions'] : ['ask'];
+    return this.serverHoldsTransactions ? [...SENT_FEATURES, 'transactions'] : SENT_FEATURES;
   }
 
   /** Begin a store transaction on the server; resolves its txId. */
@@ -543,8 +561,9 @@ export class RemoteDataset implements IDataset {
 
   /**
    * The url form: one POST to `{url}/call/@_linked/server/<method>`. Resolves the parsed
-   * body (`null` is a valid result: a method that returned `undefined`). Messages name the
-   * url and the method, never the token.
+   * body (`null` is a valid result: a method that returned `undefined`), read with `JSONParser`,
+   * the counterpart of the `JSONWriter` the server answers with, so a date is a `Date` as in the
+   * no-url form. Messages name the url and the method, never the token.
    */
   private async post(method: Method, args: unknown[]): Promise<unknown> {
     const base = this.url ?? '';
@@ -586,12 +605,22 @@ export class RemoteDataset implements IDataset {
       );
     }
 
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (err) {
+      const cause = err instanceof Error ? err.message : String(err);
+      throw new RemoteDatasetUnreachableError(
+        `RemoteDataset: the answer of the data server at ${base} broke off (${method}): ${cause}`,
+        base,
+        0,
+      );
+    }
     let body: unknown = undefined;
     let isJson = false;
     if (text) {
       try {
-        body = JSON.parse(text);
+        body = JSONParser.parse(text);
         isJson = true;
       } catch {
         body = text;
@@ -617,9 +646,10 @@ export class RemoteDataset implements IDataset {
 
     const record = body && typeof body === 'object' ? (body as Record<string, unknown>) : undefined;
     const code = typeof record?.code === 'string' ? record.code : undefined;
+    const serverMessage = typeof record?.error === 'string' ? record.error : undefined;
     const detail =
-      typeof record?.error === 'string'
-        ? record.error
+      serverMessage !== undefined
+        ? serverMessage
         : typeof body === 'string' && body
           ? body
           : response.statusText;
@@ -628,11 +658,11 @@ export class RemoteDataset implements IDataset {
     }${detail ? `: ${detail}` : ''}`;
 
     if (response.status === 401 || response.status === 403) {
-      throw new RemoteDatasetUnauthorizedError(message, base, response.status, code);
+      throw new RemoteDatasetUnauthorizedError(message, base, response.status, code, serverMessage);
     }
     if (method === 'ping' && (PING_UNREACHABLE_STATUSES.has(response.status) || !isJson)) {
-      throw new RemoteDatasetUnreachableError(message, base, response.status, code);
+      throw new RemoteDatasetUnreachableError(message, base, response.status, code, serverMessage);
     }
-    throw new RemoteDatasetError(message, base, response.status, code);
+    throw new RemoteDatasetError(message, base, response.status, code, serverMessage);
   }
 }

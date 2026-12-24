@@ -34,13 +34,18 @@ import {
   type GraphQueryErrorCode,
 } from '@_linked/core/queries/graphQuery';
 import { lower } from '@_linked/core/queries/lower';
+import { assertQuerySupported } from '@_linked/core/queries/queryDispatch';
 import { readKindOf, readKindOfJSON, type ReadKind } from '@_linked/core/queries/readQuery';
+import { isLinkedError } from '@_linked/core/utils/linkedError';
+import { LinkedStorage } from '@_linked/core/utils/LinkedStorage';
 import type { ShapeCatalog } from '@_linked/core/utils/ShapeCatalog';
+import { catalogOf, getShapeClass, withShapeCatalog } from '@_linked/core/utils/ShapeClass';
 import {
   checkQueryAccess,
   type QueryOperation,
 } from '@_linked/server-utils/utils/QueryAccess';
 import { ServerCallError } from '@_linked/server-utils/utils/ServerCallError';
+import { RemoteDatasetError, UNSUPPORTED_QUERY_FEATURE } from '../shapes/quadstores/RemoteDataset.js';
 import { getRawQueriesMode } from './rawQueries.js';
 import { getRpcExposureMode } from './rpcExposure.js';
 import { sharedState } from '@_linked/core/utils/sharedState';
@@ -236,7 +241,8 @@ export function lowerForAccessCheck(builder: any): unknown {
 /**
  * Check `builder` (rehydrated from `query` with `toQueryBuilder`) against the
  * store access rules. Throws a `ServerCallError` (400/401/403) when the current
- * call may not run it; the caller then hands the same builder to the store.
+ * call may not run it, then (501) when its store cannot run it (see
+ * {@link assertStoreSupports}); the caller then hands the same builder to the store.
  *
  * Deliberately returns nothing: a query builder is a thenable, so resolving an
  * async function with one would run it.
@@ -254,6 +260,29 @@ export async function authorizeGenericQuery(
     mode: getRpcExposureMode(),
     endpoint,
   });
+  assertStoreSupports(builder);
+}
+
+/**
+ * Refuse a query that needs a feature (`groupBy`, `min`, `max`) the store it routes to does not
+ * declare in `supports`. `LinkedStorage` refuses it too, but with a plain `Error`, which the
+ * caller would get as a bare 500; here core's message goes out with 501 and
+ * `unsupported-query-feature`. Runs after the access check: only a caller who may run the query
+ * learns what the store lacks.
+ */
+function assertStoreSupports(builder: any): void {
+  const shape = builder?.shape?.id;
+  if (typeof shape !== 'string') return;
+  // Resolved in the query's catalog, as `LinkedStorage` routes it.
+  const store = withShapeCatalog(catalogOf(builder), () =>
+    LinkedStorage.getDatasetForShapeClass(getShapeClass(shape))
+  );
+  if (!store) return;
+  try {
+    assertQuerySupported(store, builder);
+  } catch (err) {
+    throw callError(501, UNSUPPORTED_QUERY_FEATURE, (err as Error).message, err);
+  }
 }
 
 /** Check a raw SPARQL query against the `rawQueries` setting (see utils/rawQueries). */
@@ -329,5 +358,22 @@ export function graphQueryCallError(err: unknown): unknown {
   const status = Object.prototype.hasOwnProperty.call(GRAPH_REFUSAL_STATUS, code)
     ? GRAPH_REFUSAL_STATUS[code as GraphQueryErrorCode]
     : 400;
-  return Object.assign(new ServerCallError(status, err.message, { cause: err }), { code: err.code });
+  return callError(status, code, err.message, err);
+}
+
+/**
+ * The `unsupported-query-feature` refusal of the data server behind a store of this server (a
+ * `RemoteDataset`) as the answer the caller gets: that server's own message, without its url. Any
+ * other error is returned as is.
+ */
+export function featureCallError(err: unknown): unknown {
+  if (isLinkedError(err, RemoteDatasetError) && err.code === UNSUPPORTED_QUERY_FEATURE) {
+    return callError(501, UNSUPPORTED_QUERY_FEATURE, err.detail ?? 'Query feature not supported', err);
+  }
+  return err;
+}
+
+/** A `ServerCallError` with a `code`, which the call route sends as `{error, code}`. */
+function callError(status: number, code: string, message: string, cause: unknown): ServerCallError {
+  return Object.assign(new ServerCallError(status, message, { cause }), { code });
 }
