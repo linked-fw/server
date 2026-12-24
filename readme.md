@@ -361,6 +361,15 @@ semantics are under [Error semantics](#error-semantics). `token` is ignored.
   to. One that does not declare the feature is not asked: the answer is 501 with the code
   `unsupported-query-feature` (exported as `UNSUPPORTED_QUERY_FEATURE`) and a message that names the
   feature. A server whose store is a `RemoteDataset` itself passes that refusal on.
+- **Query contexts** (`getQueryContext('user')`) are filled in when the query is sent, in both
+  forms, with the value they have in the caller's process at that moment. The server refuses a
+  reference (`{"@ctx": …}`, 400): its contexts are not the caller's. Only what is sent changes; the
+  query and its `toJSON()` keep the reference. Without a value nothing is sent: a select resolves
+  `null`, as with any store; a write, a count and an ask reject with core's
+  `UnresolvedContextError` (a count or ask *of* that node resolves `0` or `false`). A property of a
+  context (`getQueryContext('user').name`) is refused before it is sent: read the value first and
+  use it in the query. Core keeps contexts per process, not per request, so a backend that serves
+  several users passes the user's id in the query instead.
 - A triples or terms read and a delete without a shape (`Shape.delete(ids)`) are refused without
   being sent: the server has no access rule for them, and answers 400.
 - The server's `readQuery` checks a read under the access rule of its kind, read from the body
@@ -419,14 +428,15 @@ semantics are under [Error semantics](#error-semantics). `token` is ignored.
 - Errors, each carrying `url` (the base), `status` (0 when no HTTP answer came back) and `code`
   and `detail` (the error body's `code` and `error`, when the server sent them). Messages name the
   url and the method, never the token. A write whose answer did not arrive may have been carried
-  out; only a read tells.
+  out; only a read tells. That holds for `commit` too, also when core's transaction then says
+  `rolledBack` ([backlog 010](docs/backlog/010-commit-without-a-clear-answer.md)).
 
   | Answer | Error |
   | --- | --- |
   | no HTTP answer, or one that breaks off before its body ends | `RemoteDatasetUnreachableError` (status 0) |
   | 401 or 403 | `RemoteDatasetUnauthorizedError` |
   | on `ping` only: 404, 501, 502, 503, 504, or a body that is not JSON | `RemoteDatasetUnreachableError` |
-  | any other non-2xx | `RemoteDatasetError` |
+  | any other non-2xx, or a 200 whose body is empty or not JSON | `RemoteDatasetError` |
 
   `RemoteDatasetUnreachableError` and `RemoteDatasetUnauthorizedError` extend
   `RemoteDatasetError`, which extends `Error`; match them with `instanceof`.

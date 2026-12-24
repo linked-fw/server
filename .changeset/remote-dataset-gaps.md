@@ -9,3 +9,5 @@
 - An answer that breaks off while its body is read is a `RemoteDatasetUnreachableError` (status 0), not the raw network error. A write that ends so may have been carried out.
 - A graph query refused with `graph-not-routed` arrives as a `GraphQueryError` with that code.
 - `RemoteDatasetError.detail` is the server's own message (the body's `error`), without the url that `message` names.
+- Query contexts (`getQueryContext('user')`) work: the caller's value is filled in when the query is sent, in both forms, also in a write and in a transaction. Until now the server refused every such query with 400. Without a value nothing is sent: a select resolves `null`, a write rejects with core's `UnresolvedContextError`. A property of a context (`getQueryContext('user').name`) is refused before it is sent: read the value first.
+- With a `url`, a 200 with an empty body is a `RemoteDatasetError`. It was read as `undefined`, so a commit counted as done and a select as no match.
