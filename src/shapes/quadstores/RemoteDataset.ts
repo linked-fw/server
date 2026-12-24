@@ -5,6 +5,8 @@ import { Server } from '@_linked/server-utils/utils/Server';
 import type { CallContext } from '@_linked/server-utils/utils/CallContext';
 import type { IDataset } from '@_linked/core/interfaces/IDataset';
 import type { QueryFeature } from '@_linked/core/queries/queryFeatures';
+import { CONTEXT_REF_KEY, resolveContextId } from '@_linked/core/queries/ContextRef';
+import { UnresolvedContextError } from '@_linked/core/queries/QueryContext';
 import type { SelectQuery } from '@_linked/core/queries/SelectQuery';
 import type { CountQuery } from '@_linked/core/queries/CountQuery';
 import type { AskQuery } from '@_linked/core/queries/AskQuery';
@@ -226,6 +228,49 @@ function graphQueryFailure(err: unknown, query: GraphQuery): unknown {
   return refusal;
 }
 
+/** The places of an envelope that hold a node's bare IRI; everywhere else a node is `{"@id": iri}`. */
+const IRI_PLACES: ReadonlySet<string> = new Set(['subject', 'subjects', 'targetId', 'ids']);
+
+/**
+ * A query's DSL-JSON with every query-context reference (`{"@ctx": "user"}`) replaced by the node
+ * the context stands for in this process, now, as a store called here resolves it when it lowers
+ * the query. The data server refuses a reference: its contexts are its own, not the caller's.
+ *
+ * A context without a value throws core's `UnresolvedContextError`, so nothing is sent: a select
+ * then answers `null` ("not ready"), a count, an ask and a write reject. A property read off a
+ * context (`{"@ctx": …, "@path": …}`) has no form without the context, and is refused.
+ *
+ * Core writes a context without a value in `{remove}` or `.forAll` as `null`, without its name. Sent
+ * on, the removal would do nothing and look done, so that is unresolved too.
+ */
+function withContextValues(json: unknown): unknown {
+  const known = (key: string, value: unknown) => {
+    if (Array.isArray(value) && value.some((id) => id === null || id === undefined)) {
+      throw new UnresolvedContextError(`<unknown, in ${key}>`);
+    }
+  };
+  const fill = (value: unknown, bareIri: boolean): unknown => {
+    if (Array.isArray(value)) return value.map((item) => fill(item, bareIri));
+    if (!value || typeof value !== 'object') return value;
+    if (Object.prototype.hasOwnProperty.call(value, CONTEXT_REF_KEY)) {
+      const { [CONTEXT_REF_KEY]: name, '@path': path } = value as Record<string, string>;
+      if (path !== undefined) {
+        throw new Error(
+          `RemoteDataset: this query reads "${path}" of the query context "${name}", which the data server ` +
+            'cannot do: its contexts are its own. Read the value first and use it in the query.',
+        );
+      }
+      const id = resolveContextId(name, true);
+      return bareIri ? id : { '@id': id };
+    }
+    known('@remove', (value as Record<string, unknown>)['@remove']);
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, fill(item, false)]));
+  };
+  if (!json || typeof json !== 'object') return json;
+  known('subjects', (json as Record<string, unknown>).subjects);
+  return Object.fromEntries(Object.entries(json).map(([key, item]) => [key, fill(item, IRI_PLACES.has(key))]));
+}
+
 /** The portable names a remote store expands from its own registry cache, with their record class. */
 const REGISTRY_EXPANDED: ReadonlyMap<string, string> = new Map([
   [graphs.allOntologies, OntologyGraph.targetClass.id],
@@ -399,7 +444,7 @@ export class RemoteDataset implements IDataset {
 
   // Queries serialize to DSL-JSON for the wire: the live (closed) query can't cross a call
   // as-is, so we ship `toJSON()` and the server's generic provider rehydrates it with
-  // `fromJSON()`.
+  // `fromJSON()`. Query contexts are filled in on the way (see `withContextValues`).
 
   /**
    * A select, count or ask, posted to the server's one read method, `readQuery`; the server
@@ -413,7 +458,7 @@ export class RemoteDataset implements IDataset {
       case 'count':
       case 'ask': {
         const live = query as SelectQuery | CountQuery | AskQuery;
-        return this.call<ReadResult<Q>>('readQuery', await this.withReadGraphs(live.toJSON()));
+        return this.call<ReadResult<Q>>('readQuery', await this.withReadGraphs(withContextValues(live.toJSON())));
       }
       case 'triples':
       case 'triples_terms':
@@ -423,16 +468,16 @@ export class RemoteDataset implements IDataset {
     }
   }
 
-  updateQuery(query: UpdateQuery): Promise<UpdateResult> {
-    return this.call('updateQuery', query.toJSON());
+  async updateQuery(query: UpdateQuery): Promise<UpdateResult> {
+    return this.call('updateQuery', withContextValues(query.toJSON()));
   }
 
-  createQuery(query: CreateQuery): Promise<CreateResult> {
-    return this.call('createQuery', query.toJSON());
+  async createQuery(query: CreateQuery): Promise<CreateResult> {
+    return this.call('createQuery', withContextValues(query.toJSON()));
   }
 
-  deleteQuery(query: DeleteQuery): Promise<DeleteResponse> {
-    return this.call('deleteQuery', query.toJSON());
+  async deleteQuery(query: DeleteQuery): Promise<DeleteResponse> {
+    return this.call('deleteQuery', withContextValues(query.toJSON()));
   }
 
   /**
@@ -636,9 +681,10 @@ export class RemoteDataset implements IDataset {
           response.status,
         );
       }
-      if (!text) return undefined;
+      // The server always answers JSON, `null` for nothing: an empty body is a lost answer, never
+      // "no match" or "committed".
       throw new RemoteDatasetError(
-        `RemoteDataset: the data server at ${base} answered ${method} with a body that is not JSON`,
+        `RemoteDataset: the data server at ${base} answered ${method} with ${text ? 'a body that is not JSON' : 'an empty body'}`,
         base,
         response.status,
       );

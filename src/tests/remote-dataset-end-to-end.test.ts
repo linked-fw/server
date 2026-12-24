@@ -11,6 +11,7 @@ import { linkedPackage } from '@_linked/core/utils/Package';
 import { LinkedStorage } from '@_linked/core/utils/LinkedStorage';
 import { InMemoryDataset } from '@_linked/core/memory/InMemoryDataset';
 import { SparqlDataset } from '@_linked/core/sparql/SparqlDataset';
+import { getQueryContext, setQueryContext, UnresolvedContextError } from '@_linked/core/queries/QueryContext';
 import { inTransaction } from '@_linked/core/queries/transactionQuery';
 import { Server } from '@_linked/server-utils/utils/Server';
 import { withAccess } from '@_linked/server-utils/utils/QueryAccess';
@@ -62,6 +63,15 @@ class Person extends Shape {
   }
   @objectProperty({ path: { id: NS + 'secret' }, shape: Secret, maxCount: 1 })
   get secret(): Secret {
+    return null as any;
+  }
+  @objectProperty({ path: { id: NS + 'friend' }, shape: Person })
+  get friends(): Person[] {
+    return null as any;
+  }
+  // named as a place of the envelope that holds a bare IRI
+  @objectProperty({ path: { id: NS + 'ids' }, shape: Person, maxCount: 1 })
+  get ids(): Person {
     return null as any;
   }
 }
@@ -366,6 +376,219 @@ describe('an answer that breaks off while its body is read', () => {
       }
     } finally {
       await new Promise<void>((resolve) => broken.close(() => resolve()));
+    }
+  });
+});
+
+describe('query contexts', () => {
+  const ANN = NS + 'ann';
+  const BEN = NS + 'ben';
+  const CAT = NS + 'cat';
+  const user = () => getQueryContext('e2eUser') as any;
+  const setUser = (id?: string) => setQueryContext('e2eUser', id ? { id } : null, Person);
+  const names = (rows: any) => rows.map((r: any) => r.name).sort();
+
+  /** What the server was sent, so a value of its own context could not have been used. */
+  const sent = () => {
+    const bodies: any[] = [];
+    const real = globalThis.fetch;
+    jest.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init: any) => {
+      bodies.push(JSON.parse(init.body).args[0]);
+      // From here on the shared context holds what "the server's side" has set.
+      setUser(CAT);
+      return real(input, init);
+    });
+    return bodies;
+  };
+
+  /** The form without url, over HTTP to the same server. */
+  const withoutUrl = async () => {
+    const { LincdServerProxy } = await import('@_linked/server-utils/utils/LincdServerProxy');
+    const proxy: any = LincdServerProxy.getFromURI(base);
+    jest.spyOn(Server, 'call').mockImplementation((pkg: any, options: any, ...args: unknown[]) =>
+      proxy.call(pkg, { ...options, headers: { Authorization: 'Bearer alice' } }, ...args),
+    );
+    return new RemoteDataset();
+  };
+
+  beforeEach(() => {
+    store.store.update(`PREFIX ex: <${NS}> INSERT DATA { ex:ben ex:friend ex:ann ; ex:ids ex:ann . ex:cat ex:friend ex:ben }`);
+  });
+  afterEach(() => setUser());
+
+  it("sends the caller's value at the moment of sending, in both forms", async () => {
+    setUser();
+    const byId = P.select((p: any) => p.name).for(user());
+    const friends = P.select((p: any) => p.name).where((p: any) => p.friends.equals(user()));
+    const label = P.select((p: any) => p.name).where((p: any) => p.ids.equals(user()));
+    const notMe = P.select((p: any) => p.name).minus((p: any) => p.equals(user()));
+    for (const target of [remote, await withoutUrl()]) {
+      const bodies = sent();
+      const run = (query: any) => {
+        setUser(ANN);
+        return query.exec(target);
+      };
+      expect((await run(byId)).name).toBe('Ann');
+      expect(names(await run(friends))).toEqual(['Ben']);
+      expect(names(await run(label))).toEqual(['Ben']);
+      expect(names(await run(notMe))).toEqual(['Ben', 'Cat']);
+      expect(await run(friends.toCount())).toBe(1);
+      expect(bodies[0].subject).toBe(ANN);
+      expect(bodies[2].where).toEqual({ ids: { '@id': ANN } });
+      expect(JSON.stringify(bodies)).not.toContain('@ctx');
+      jest.mocked(globalThis.fetch).mockRestore();
+    }
+    // the query itself keeps its reference
+    expect(friends.toJSON().where).toEqual({ 'friends.some': { '': { '@ctx': 'e2eUser' } } });
+  });
+
+  it('fills in the target, a value and an added value of an update, a list of a create, and the ids of a delete', async () => {
+    setUser();
+    const target = P.update({ hobby: 'go' }).for(user());
+    const value = P.update({ ids: user() }).for(CAT);
+    const added = P.update({ friends: { add: [user()] } }).for(ANN);
+    const create = P.create({ name: 'Dan', friends: [{ id: BEN }, user()] });
+    const del = P.delete(user());
+    const bodies = sent();
+    for (const query of [target, value, added, create, del]) {
+      setUser(BEN);
+      await query.exec(remote);
+    }
+    expect(bodies[0].targetId).toBe(BEN);
+    expect(bodies[1].data).toEqual({ ids: { '@id': BEN } });
+    expect(bodies[2].data).toEqual({ friends: { '@add': [{ '@id': BEN }] } });
+    expect(bodies[3].data.friends).toEqual({ '@list': [{ '@id': BEN }, { '@id': BEN }] });
+    expect(bodies[4].ids).toEqual([BEN]);
+    expect(names(await P.select((p: any) => p.name).exec(store))).toEqual(['Ann', 'Cat', 'Dan']);
+  });
+
+  it('works in a transaction, and an unset context leaves the transaction open, as in core', async () => {
+    const held = new InMemoryDataset();
+    LinkedStorage.setDefaultDataset(held);
+    const { id } = await P.create({ name: 'Ann' }).exec(held);
+    await remote.init();
+    const tx = new (LinkedStorage.begin().constructor as any)({
+      datasetFor: () => remote,
+      readQuery: (q: any) => remote.readQuery(q),
+      createQuery: (q: any) => remote.createQuery(q),
+      updateQuery: (q: any) => remote.updateQuery(q),
+      deleteQuery: (q: any) => remote.deleteQuery(q),
+    });
+    setUser();
+    const rename = P.update({ name: 'Anna' }).for(user());
+    await expect(rename.exec(tx)).rejects.toBeInstanceOf(UnresolvedContextError);
+    expect(tx.state).toBe('open');
+    setUser(id);
+    await rename.exec(tx);
+    expect(names(await P.select((p: any) => p.name).exec(held))).toEqual(['Ann']);
+    await tx.commit();
+    expect(names(await P.select((p: any) => p.name).exec(held))).toEqual(['Anna']);
+  });
+
+  it('sends nothing without a value, and answers as a store called directly', async () => {
+    setUser();
+    const where = P.select((p: any) => p.name).where((p: any) => p.friends.equals(user()));
+    const reads = {
+      subject: P.select((p: any) => p.name).for(user()),
+      where,
+      grouped: P.select((p: any) => ({ hobby: p.hobby, n: Expr.count() }))
+        .where((p: any) => p.friends.equals(user()))
+        .groupBy('hobby'),
+      count: where.toCount(),
+      ask: { exec: (target: any) => where.exists(target) },
+      askOfSubject: { exec: (target: any) => P.select().for(user()).exists(target) },
+      countOfSubject: P.select().for(user()).toCount(),
+      write: P.update({ ids: user() }).for(CAT),
+      remove: P.delete(user()),
+      removeValue: P.update({ friends: { remove: [user()] } }).for(BEN),
+    };
+    const outcome = (query: any, target: unknown) =>
+      Promise.resolve(query.exec(target)).then(
+        (value: unknown) => ({ value }),
+        (err: any) => ({
+          error: err.name,
+          // core writes a context without a value in `{remove}` as null: its name is gone
+          ...(query === reads.removeValue ? {} : { context: err.contextName }),
+        }),
+      );
+    const bodies = sent();
+    const unresolved = { error: 'UnresolvedContextError', context: 'e2eUser' };
+    const expected: Record<string, unknown> = {
+      subject: { value: null },
+      where: { value: null },
+      grouped: { value: null },
+      count: unresolved,
+      ask: unresolved,
+      askOfSubject: { value: false },
+      countOfSubject: { value: 0 },
+      write: unresolved,
+      remove: unresolved,
+      removeValue: { error: 'UnresolvedContextError' },
+    };
+    for (const [name, query] of Object.entries(reads)) {
+      expect([name, await outcome(query, remote)]).toEqual([name, expected[name]]);
+      expect([name, await outcome(query, store)]).toEqual([name, expected[name]]);
+    }
+    // `.forAll` loses the name too; not ready, so null
+    expect(await P.select((p: any) => p.name).forAll([user()]).exec(remote)).toBe(null);
+    expect(bodies).toEqual([]);
+  });
+
+  it('refuses a property read off a context, before sending', async () => {
+    setUser(ANN);
+    const query = P.select((p: any) => p.name).where((p: any) => p.name.equals(user().name));
+    const bodies = sent();
+    const err = await caught(query.exec(remote));
+    expect(err.message).toMatch(/reads "name" of the query context "e2eUser".*Read the value first/);
+    expect(bodies).toEqual([]);
+  });
+
+  it('the server still refuses a reference, also when a context of that name is set there', async () => {
+    setUser(ANN);
+    const json = P.select((p: any) => p.name).where((p: any) => p.friends.equals(user())).toJSON();
+    await expect((remote as any).call('readQuery', json)).rejects.toMatchObject({ status: 400 });
+    expect(store.ran).toBe(0);
+  });
+});
+
+describe('an empty body', () => {
+  it('is an error where an answer is due, not "no match" or "committed"; null is an answer', async () => {
+    const empty = http.createServer((req, res) => {
+      req.resume();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end();
+    });
+    await new Promise<void>((resolve) => empty.listen(0, () => resolve()));
+    try {
+      const target = new RemoteDataset({ url: `http://127.0.0.1:${(empty.address() as AddressInfo).port}` });
+      for (const [method, send] of [
+        ['readQuery', () => target.readQuery(P.select((p: any) => p.name))],
+        ['deleteQuery', () => target.deleteQuery(P.delete(NS + 'ann'))],
+        ['commit', () => target.commit('t1')],
+        ['rollback', () => target.rollback('t1')],
+      ] as const) {
+        const err = await caught(send());
+        expect(err).toBeInstanceOf(RemoteDatasetError);
+        expect(err).not.toBeInstanceOf(RemoteDatasetUnreachableError);
+        expect(err.status).toBe(200);
+        expect(err.message).toContain(`answered ${method} with an empty body`);
+      }
+      await expect(target.init()).rejects.toBeInstanceOf(RemoteDatasetUnreachableError);
+    } finally {
+      await new Promise<void>((resolve) => empty.close(() => resolve()));
+    }
+  });
+
+  it('the server answers commit and rollback with null', async () => {
+    LinkedStorage.setDefaultDataset(new InMemoryDataset());
+    for (const method of ['commit', 'rollback'] as const) {
+      const txId = await remote.beginTransaction();
+      const res = await fetch(`${base}/call/@_linked/server/${method}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer alice' },
+        body: JSON.stringify({ args: [txId] }),
+      });
+      expect([res.status, await res.text()]).toEqual([200, 'null']);
     }
   });
 });
