@@ -169,6 +169,22 @@ describe('store transactions over /call', () => {
     expect(namesOf((await call(base, 'readQuery', [selectNames()], ALICE)).json)).toEqual([]);
   });
 
+  it('a delete that keeps incoming links is refused in a transaction too, and rolls it back', async () => {
+    const base = await listen();
+    const ann = (await call(base, 'createQuery', [create('Ann')], ALICE)).json.id as string;
+    const del = (keepIncoming: boolean, txId: string) =>
+      ({ ...inTransaction(TxPerson.delete(ann), txId).toJSON(), ...(keepIncoming ? { keepIncoming } : {}) });
+    let txId = (await call(base, 'beginTransaction', [], ALICE)).json as string;
+    expect((await call(base, 'deleteQuery', [del(true, txId)], ALICE)).status).toBe(400);
+    expect((await call(base, 'commit', [txId], ALICE)).status).toBe(409);
+    expect(namesOf((await call(base, 'readQuery', [selectNames()], ALICE)).json)).toEqual(['Ann']);
+    // a plain delete in a transaction still runs
+    txId = (await call(base, 'beginTransaction', [], ALICE)).json as string;
+    expect((await call(base, 'deleteQuery', [del(false, txId)], ALICE)).status).toBe(200);
+    expect((await call(base, 'commit', [txId], ALICE)).status).toBe(200);
+    expect(namesOf((await call(base, 'readQuery', [selectNames()], ALICE)).json)).toEqual([]);
+  });
+
   it('a query with a txId on /api is refused, and rolls the transaction back', async () => {
     const base = await listen();
     const txId = (await call(base, 'beginTransaction', [], ALICE)).json as string;
