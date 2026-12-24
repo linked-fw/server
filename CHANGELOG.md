@@ -1,5 +1,11 @@
 # @\_linked/server
 
+## 4.0.2
+
+### Patch Changes
+
+- [#243](https://github.com/linked-fw/server/pull/243) [`65d7819`](https://github.com/linked-fw/server/commit/65d781957d7bd4dd417ae493b325ae12898a245f) Thanks [@carlenmy](https://github.com/carlenmy)! - The generic query endpoints (`/call/@_linked/server/deleteQuery`, `/api/delete`) now refuse a delete with `keepIncoming: true` (400): it let a client delete a node and leave the links to it, past an app's checks on those links. Backend code passing a live builder is unaffected. An app whose store is a `RemoteDataset` and that writes its own shape graphs (`LINKED_GRAPH_WRITER=app`) can no longer run core's one-time shape-sync cleanup through this plane; such an app leaves graph writing to the host (`LINKED_GRAPH_WRITER=host`).
+
 ## 4.0.1
 
 ### Patch Changes
