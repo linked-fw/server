@@ -7,6 +7,7 @@ import type { QueryOperation } from '@_linked/server-utils/utils/QueryAccess';
 import {
   authorizeGenericQuery,
   authorizeGraphQuery,
+  featureCallError,
   graphQueryCallError,
   resolveQueryCatalog,
   toGraphQuery,
@@ -145,7 +146,7 @@ export default class LincdServerBackendProvider extends BackendProvider {
     } catch (err) {
       // A select whose query context is not ready did not run: it fails nothing (as in core).
       if (!isLinkedError(err, UnresolvedContextError)) await abandonTransactionOf(json);
-      throw transactionCallError(err);
+      throw transactionCallError(featureCallError(err));
     }
   }
 

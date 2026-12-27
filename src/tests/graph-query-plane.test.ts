@@ -266,9 +266,17 @@ describe('RemoteDataset against the plane', () => {
     const result = await remote.graphQuery(queries.graph_replace as any);
     expect(result.graph).toBe(G);
     expect(store.ran).toEqual([queries.graph_replace]);
-    store.refuseWith(new GraphQueryError('graph-not-registered', 'no record', G));
-    const err = await remote.graphQuery(queries.graph_replace as any).catch((e) => e);
-    expect(isGraphQueryError(err, 'graph-not-registered')).toBe(true);
+    for (const code of [
+      'graph-exists',
+      'graph-not-registered',
+      'graph-name-read-only',
+      'graph-not-routed',
+      'unsupported-query-kind',
+    ] as const) {
+      store.refuseWith(new GraphQueryError(code, `refused ${code}`, G));
+      const err = await remote.graphQuery(queries.graph_replace as any).catch((e) => e);
+      expect(isGraphQueryError(err, code)).toBe(true);
+    }
   });
 
   it('is refused (403) where the store has no graph rule', async () => {

@@ -229,9 +229,9 @@ describe('store transactions over /call', () => {
   it('RemoteDataset declares transactions after a ping that lists them, and calls the three methods', async () => {
     const base = await listen();
     const remote = new RemoteDataset({ url: base, token: 'alice' });
-    expect(remote.supports).toEqual(['ask']);
+    expect(remote.supports).toEqual(['ask', 'groupBy', 'min', 'max']);
     await remote.init();
-    expect(remote.supports).toEqual(['ask', 'transactions']);
+    expect(remote.supports).toEqual(['ask', 'groupBy', 'min', 'max', 'transactions']);
     const txId = await remote.beginTransaction();
     expect((await call(base, 'createQuery', [create('Ann', txId)], ALICE)).status).toBe(200);
     await remote.commit(txId);

@@ -63,7 +63,9 @@ in `two-copies-built.test.ts` (core backlog 060). Fix with core's.
 - **No-url form over HTTP loses the code.** server-utils' `Server.call` builds its
   `ServerCallError` from `{error}` only, so a browser's `RemoteDataset` sees a graph refusal as
   its status (501 still maps to `unsupported-query-kind`). Unreachable today: graph statics are
-  server-only.
+  server-only. Reachable since report 032: a grouped select the backend's store does not support is
+  refused with 501 `unsupported-query-feature`; the browser gets the status and the message, not
+  the code.
 - **Observation by target only.** The ontology phase counts every graph query on the synced
   dataset while the sync runs, so a concurrent caller's graph write on the default dataset would
   be reported as the sync's.
