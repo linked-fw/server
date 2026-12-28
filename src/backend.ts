@@ -9,6 +9,7 @@ import {
   authorizeGraphQuery,
   featureCallError,
   graphQueryCallError,
+  outcomeCallError,
   resolveQueryCatalog,
   toGraphQuery,
   toQueryBuilder,
@@ -98,7 +99,7 @@ export default class LincdServerBackendProvider extends BackendProvider {
     try {
       await transactions.commit(txId, transactionCaller());
     } catch (err) {
-      throw transactionCallError(err);
+      throw outcomeCallError(transactionCallError(err));
     }
   }
 
@@ -131,7 +132,12 @@ export default class LincdServerBackendProvider extends BackendProvider {
       const authorize = () => authorizeGenericQuery(operation, json, query, endpoint);
       if (!txIdOf(query)) {
         await authorize();
-        return await direct(query);
+        try {
+          return await direct(query);
+        } catch (err) {
+          // A read changes nothing, however it was lost.
+          throw operation === 'select' || operation === 'ask' ? err : outcomeCallError(err);
+        }
       }
       assertStoresHoldTransactions();
       return await transactions.query(
@@ -217,7 +223,7 @@ export default class LincdServerBackendProvider extends BackendProvider {
     try {
       return await LinkedStorage.graphQuery(query);
     } catch (err) {
-      throw graphQueryCallError(err);
+      throw outcomeCallError(graphQueryCallError(err));
     }
   }
 }

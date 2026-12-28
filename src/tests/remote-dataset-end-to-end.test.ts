@@ -9,9 +9,16 @@ import { literalProperty, objectProperty } from '@_linked/core/shapes/SHACL';
 import { xsd } from '@_linked/core/ontologies/xsd';
 import { linkedPackage } from '@_linked/core/utils/Package';
 import { LinkedStorage } from '@_linked/core/utils/LinkedStorage';
+import { TypedLiteral } from '@_linked/core/extensions/TypedLiteral';
+import { registerQueryExtension } from '@_linked/core/extensions/queryExtensions';
+import { ExpressionNode } from '@_linked/core/expressions/ExpressionNode';
+import { fromJSON } from '@_linked/core/queries/fromJSON';
+import { ALL_QUERY_FEATURES } from '@_linked/core/queries/queryFeatures';
+import { isOutcomeUnknown } from '@_linked/core/utils/outcomeUnknown';
 import { InMemoryDataset } from '@_linked/core/memory/InMemoryDataset';
 import { SparqlDataset } from '@_linked/core/sparql/SparqlDataset';
 import { getQueryContext, setQueryContext, UnresolvedContextError } from '@_linked/core/queries/QueryContext';
+import { fillQueryContexts } from '@_linked/core/queries/ContextRef';
 import { inTransaction } from '@_linked/core/queries/transactionQuery';
 import { Server } from '@_linked/server-utils/utils/Server';
 import { withAccess } from '@_linked/server-utils/utils/QueryAccess';
@@ -41,6 +48,37 @@ class Secret extends Shape {
     return '';
   }
 }
+
+// `name` is declared here, so it does not say whether an open or a protected node is read
+@linkedShape({ name: 'E2ENamed' })
+class Named extends Shape {
+  static targetClass = { id: NS + 'Named' };
+  @literalProperty({ path: { id: NS + 'title' }, maxCount: 1 })
+  get title(): string {
+    return '';
+  }
+}
+
+@linkedShape({ name: 'E2EVault' })
+class Vault extends Named {
+  static targetClass = { id: NS + 'Vault' };
+}
+
+@linkedShape({ name: 'E2ERoom' })
+class Room extends Named {
+  static targetClass = { id: NS + 'Room' };
+  @literalProperty({ path: { id: NS + 'code' }, datatype: { id: NS + 'Code' }, maxCount: 1 })
+  get code(): TypedLiteral {
+    return null as any;
+  }
+  @literalProperty({ path: { id: NS + 'area' }, datatype: { id: NS + 'Area' }, maxCount: 1 })
+  get area(): TypedLiteral {
+    return null as any;
+  }
+}
+
+/** The value of an extension's datatype. */
+class Area extends TypedLiteral {}
 
 @linkedShape({ name: 'E2EPerson' })
 class Person extends Shape {
@@ -79,8 +117,12 @@ const P = Person as any;
 
 /** SparqlDataset on a store in memory; counts what reaches it. */
 class OxigraphDataset extends SparqlDataset {
-  readonly store = new oxigraph.Store();
+  store = new oxigraph.Store();
   ran = 0;
+  /** Another store object on the same data, for a rule of its own. */
+  sibling(): OxigraphDataset {
+    return Object.assign(new OxigraphDataset({} as any), { store: this.store });
+  }
   protected async executeSparqlSelect(sparql: string): Promise<any> {
     this.ran++;
     return JSON.parse(this.store.query(sparql, { results_format: 'json' }) as unknown as string);
@@ -164,8 +206,8 @@ const byHobby = () => P.select((p: any) => ({ hobby: p.hobby, n: Expr.count() })
 
 describe('grouping, min and max through a RemoteDataset', () => {
   it('needs no ping first', async () => {
-    expect(remote.supports).toEqual(['ask', 'groupBy', 'min', 'max']);
-    expect(new RemoteDataset().supports).toEqual(['ask', 'groupBy', 'min', 'max']);
+    expect(remote.supports).toEqual(['ask', 'groupBy', 'min', 'max', 'sharedNodes']);
+    expect(new RemoteDataset().supports).toEqual(['ask', 'groupBy', 'min', 'max', 'sharedNodes']);
     expect(byHobby().toJSON().requires).toEqual(['groupBy']);
     const rows = await byHobby().orderBy('hobby').exec(remote);
     expect(rows).toEqual([
@@ -507,8 +549,7 @@ describe('query contexts', () => {
         (value: unknown) => ({ value }),
         (err: any) => ({
           error: err.name,
-          // core writes a context without a value in `{remove}` as null: its name is gone
-          ...(query === reads.removeValue ? {} : { context: err.contextName }),
+          context: err.contextName,
         }),
       );
     const bodies = sent();
@@ -523,23 +564,47 @@ describe('query contexts', () => {
       countOfSubject: { value: 0 },
       write: unresolved,
       remove: unresolved,
-      removeValue: { error: 'UnresolvedContextError' },
+      removeValue: unresolved,
     };
     for (const [name, query] of Object.entries(reads)) {
       expect([name, await outcome(query, remote)]).toEqual([name, expected[name]]);
       expect([name, await outcome(query, store)]).toEqual([name, expected[name]]);
     }
-    // `.forAll` loses the name too; not ready, so null
+    // `.forAll` is resolved when the query is written; not ready, so null
     expect(await P.select((p: any) => p.name).forAll([user()]).exec(remote)).toBe(null);
     expect(bodies).toEqual([]);
   });
 
-  it('refuses a property read off a context, before sending', async () => {
-    setUser(ANN);
-    const query = P.select((p: any) => p.name).where((p: any) => p.name.equals(user().name));
+  it('a path of a context is read with the query, for the node it stands for when sent, in both forms', async () => {
+    setUser();
+    const me = getQueryContext('e2eUser', Person) as any;
+    const equal = P.select((p: any) => p.name).where((p: any) => p.name.equals(me.ids.name));
+    const some = P.select((p: any) => p.name).where((p: any) => me.friends.some((f: any) => f.equals(p)));
+    const size = P.select((p: any) => p.name).where(() => me.friends.size().gt(1));
+    const field = P.select((p: any) => ({ name: p.name, mine: me.hobby })).for(CAT);
+    const update = P.update(() => ({ hobby: me.ids.hobby.ucase() })).for(CAT);
+    for (const target of [remote, await withoutUrl()]) {
+      const bodies = sent();
+      const run = (query: any) => {
+        setUser(BEN);
+        return query.exec(target);
+      };
+      expect(names(await run(equal))).toEqual(['Ann']);
+      expect(names(await run(some))).toEqual(['Ann']);
+      expect(await run(size)).toEqual([]);
+      expect(await run(field)).toMatchObject({ name: 'Cat', mine: 'chess' });
+      await run(update);
+      expect((await P.select((p: any) => p.hobby).for(CAT).exec(store)).hobby).toBe('CHESS');
+      expect(bodies[0].where).toEqual({ name: { '@id': BEN, '@path': 'ids.name' } });
+      expect(bodies[1].where).toEqual(['some', { '@id': BEN, '@path': 'friends' }, expect.anything()]);
+      expect(JSON.stringify(bodies)).not.toContain('@ctx');
+      jest.mocked(globalThis.fetch).mockRestore();
+    }
+    // without a value nothing is sent
+    setUser();
     const bodies = sent();
-    const err = await caught(query.exec(remote));
-    expect(err.message).toMatch(/reads "name" of the query context "e2eUser".*Read the value first/);
+    expect(await equal.exec(remote)).toBe(null);
+    await expect(update.exec(remote)).rejects.toBeInstanceOf(UnresolvedContextError);
     expect(bodies).toEqual([]);
   });
 
@@ -548,6 +613,131 @@ describe('query contexts', () => {
     const json = P.select((p: any) => p.name).where((p: any) => p.friends.equals(user())).toJSON();
     await expect((remote as any).call('readQuery', json)).rejects.toMatchObject({ status: 400 });
     expect(store.ran).toBe(0);
+  });
+});
+
+// A caller names any node by its id, and says as which shape to read it.
+describe('the access check and a path of a node by its id', () => {
+  const NODE = NS + 'x1';
+  const node = (shape: any) => getQueryContext('e2eNode', shape) as any;
+  /** The query as it is sent, with `NODE` for the context, over /call and /api: status and body. */
+  const answers = async (query: { toJSON(): any }): Promise<[number, any][]> => {
+    const json = fillQueryContexts(query.toJSON(), () => NODE);
+    const kind = { update: 'update', delete: 'delete' }[json.op as string] ?? 'select';
+    const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer alice' };
+    const post = async (path: string, body: unknown): Promise<[number, any]> => {
+      const res = await fetch(base + path, { method: 'POST', headers, body: JSON.stringify(body) });
+      return [res.status, await res.json()];
+    };
+    const called = await post(`/call/@_linked/server/${kind === 'select' ? 'read' : kind}Query`, { args: [json] });
+    return kind === 'select' ? [called, await post(`/api/${kind}`, { query: json })] : [called];
+  };
+  const named = (f: any) => f.name.equals('Ann');
+  /** Every place a value of a node `x`, or what a condition on it says, could come back from. */
+  const PLACES: Record<string, (x: any) => any> = {
+    'a field': (x) => P.select((p: any) => ({ name: p.name, v: x.hobby })),
+    'a computed field': (x) => P.select((p: any) => ({ v: p.name.concat(x.hobby) })),
+    'a fallback': (x) => P.select(() => ({ v: x.hobby.defaultTo('none') })),
+    'a longer path': (x) => P.select(() => ({ v: x.ids.name })),
+    'a condition': (x) => P.select((p: any) => p.name).where((p: any) => p.hobby.equals(x.hobby)),
+    'a negation': (x) => P.select((p: any) => p.name).where((p: any) => p.hobby.equals(x.hobby).not()),
+    'not equal': (x) => P.select((p: any) => p.name).where((p: any) => p.hobby.notEquals(x.hobby)),
+    'is defined': (x) => P.select((p: any) => p.name).where(() => x.hobby.isDefined()),
+    'not in a list': (x) => P.select((p: any) => p.name).where((p: any) => p.hobby.oneOf([x.hobby]).not()),
+    some: (x) => P.select((p: any) => p.name).where(() => x.friends.some(named)),
+    every: (x) => P.select((p: any) => p.name).where(() => x.friends.every((f: any) => f.name.equals('Ben'))),
+    none: (x) => P.select((p: any) => p.name).where(() => x.friends.none(named)),
+    'in a quantifier': (x) => P.select((p: any) => p.name).where((p: any) => p.friends.every((f: any) => f.hobby.equals(x.hobby).not())),
+    'size()': (x) => P.select((p: any) => ({ name: p.name, v: x.friends.size() })),
+    'size() in a condition': (x) => P.select((p: any) => p.name).where(() => x.friends.size().equals(0)),
+    max: (x) => P.select((p: any) => ({ hobby: p.hobby, v: x.scores.max() })).groupBy('hobby'),
+    having: (x) => P.select((p: any) => ({ hobby: p.hobby, n: Expr.count() })).groupBy('hobby').having('hobby', (h: any) => h.equals(x.hobby)),
+    'a sort key': (x) => P.select((p: any) => p.name).orderBy((p: any) => p.name.concat(x.hobby)),
+    'a match': (x) => P.select((p: any) => ({ name: p.name, v: P.match((q: any) => q.hobby.equals(x.hobby)).size() })),
+    minus: (x) => P.select((p: any) => p.name).minus((p: any) => p.hobby.equals(x.hobby)),
+    'a nested select': (x) => P.select((p: any) => p.friends.select((f: any) => ({ name: f.name, v: x.hobby }))),
+    'a count': (x) => P.select().where((p: any) => p.hobby.equals(x.hobby)).toCount(),
+    'a computed value of an update': (x) => P.update(() => ({ hobby: x.hobby.ucase() })).for(NS + 'ann'),
+    'size() in the condition of an update': (x) => P.update({ name: 'hit' }).where(() => x.friends.size().equals(0)),
+    'the condition of an update': (x) => P.update({ name: 'hit' }).where((p: any) => p.hobby.equals(x.hobby)),
+    'a negated condition of an update': (x) => P.update({ name: 'hit' }).where((p: any) => p.hobby.equals(x.hobby).not()),
+    'some in the condition of an update': (x) => P.update({ name: 'hit' }).where(() => x.friends.some(named)),
+    'the condition of a delete': (x) => P.deleteWhere((p: any) => p.hobby.equals(x.hobby)),
+  };
+  /** The other nodes of the store, sorted. */
+  const others = () =>
+    (store.store.query('SELECT * { ?s ?p ?o }') as any[])
+      .map((row) => ['s', 'p', 'o'].map((name) => row.get(name).value).join(' '))
+      .filter((line) => !line.startsWith(NODE))
+      .sort();
+
+  it('a node that is no instance of the stated shape gives nothing, and no condition tells anything about it', async () => {
+    const values = 'ex:hobby "chess" ; ex:score 7 ; ex:friend ex:ann ; ex:ids ex:ann';
+    const states = {
+      hit: `ex:x1 a ex:Secret ; ${values} .`,
+      miss: 'ex:x1 a ex:Secret ; ex:hobby "golf" ; ex:friend ex:ben , ex:cat .',
+      nothing: '',
+      // the same values on an instance: shows that the query does ask for them
+      instance: `ex:x1 a ex:Person ; ${values} .`,
+    };
+    for (const [place, build] of Object.entries(PLACES)) {
+      const seen: Record<string, string> = {};
+      for (const [state, data] of Object.entries(states)) {
+        store = new OxigraphDataset({} as any);
+        store.store.update(DATA);
+        store.store.update(`PREFIX ex: <${NS}> INSERT DATA { ex:ben ex:friend ex:ann . ${data} }`);
+        LinkedStorage.setDefaultDataset(store as any);
+        LinkedStorage.setDatasetForShapes(withAccess(store.sibling(), { read: 'none', write: 'none' }) as any, Secret);
+        const got = await answers(build(node(Person)));
+        expect([place, ...got.map(([status]) => status)]).toEqual([place, ...got.map(() => 200)]);
+        seen[state] = JSON.stringify([got, others()]);
+      }
+      expect([place, seen.hit]).toEqual([place, seen.nothing]);
+      expect([place, seen.miss]).toEqual([place, seen.nothing]);
+      expect([place, seen.instance]).not.toEqual([place, seen.nothing]);
+    }
+  });
+
+  it('the stated shape decides, not the one that declares an inherited property', async () => {
+    store.store.update(`PREFIX ex: <${NS}> INSERT DATA { ex:x1 a ex:Vault ; ex:title "Ann" }`);
+    LinkedStorage.setDatasetForShapes(withAccess(store.sibling(), { read: 'none', write: 'none' }) as any, Vault);
+    try {
+      const places: Record<string, (x: any) => any> = {
+        read: (x) => P.select(() => ({ v: x.title })),
+        condition: (x) => P.select((p: any) => p.name).where((p: any) => p.name.equals(x.title)),
+        negation: (x) => P.select((p: any) => p.name).where((p: any) => p.name.equals(x.title).not()),
+        sort: (x) => P.select((p: any) => p.name).orderBy((p: any) => p.name.concat(x.title)),
+        update: (x) => P.update(() => ({ hobby: x.title.ucase() })).for(NS + 'ann'),
+        updateWhere: (x) => P.update({ hobby: 'hit' }).where((p: any) => p.name.equals(x.title)),
+        deleteWhere: (x) => P.deleteWhere((p: any) => p.name.equals(x.title).not()),
+      };
+      const before = others();
+      for (const [place, build] of Object.entries(places)) {
+        for (const [status] of await answers(build(node(Vault)))) expect([place, status]).toEqual([place, 403]);
+      }
+      expect(store.ran).toBe(0);
+      expect(others()).toEqual(before);
+      // read as a node of an open shape that has the property too: allowed, and without a value
+      const [[status, rows]] = await answers(places.condition(node(Room)));
+      expect([status, rows]).toEqual([200, []]);
+    } finally {
+      LinkedStorage.unsetDatasetForShape(Vault);
+    }
+  });
+
+  it('a node in another store than that of the query has no value, and both stores have to allow the query', async () => {
+    const rooms = new OxigraphDataset({} as any);
+    rooms.store.update(`PREFIX ex: <${NS}> INSERT DATA { ex:x1 a ex:Room ; ex:title "Ann" }`);
+    const byTitle = P.select((p: any) => p.name).where((p: any) => p.name.equals(node(Room).title));
+    try {
+      LinkedStorage.setDatasetForShapes(rooms as any, Room);
+      expect(await answers(byTitle)).toEqual([[200, []], [200, []]]);
+      expect(rooms.ran).toBe(0);
+      withAccess(rooms, { read: 'none' });
+      expect((await answers(byTitle)).map(([status]) => status)).toEqual([403, 403]);
+    } finally {
+      LinkedStorage.unsetDatasetForShape(Room);
+    }
   });
 });
 
@@ -589,6 +779,161 @@ describe('an empty body', () => {
         body: JSON.stringify({ args: [txId] }),
       });
       expect([res.status, await res.text()]).toEqual([200, 'null']);
+    }
+  });
+});
+
+describe('what core 5 adds', () => {
+  const R = Room as any;
+  const V = Vault as any;
+  const code = (text: string) => new TypedLiteral(text, NS + 'Code');
+  const extension = {
+    name: 'e2earea',
+    functions: { of: { iri: 'http://www.w3.org/2001/XMLSchema#integer' } },
+    datatypes: [{ datatype: NS + 'Area', parse: (text: string, type: string) => new Area(text, type), expression: ExpressionNode as any }],
+  };
+
+  beforeEach(() => {
+    store.store.update(`PREFIX ex: <${NS}> INSERT DATA {
+      ex:r1 a ex:Room ; ex:title "Hall" ; ex:code "A-1"^^ex:Code ; ex:area "12"^^ex:Area .
+      ex:v1 a ex:Vault ; ex:title "Gold" .
+      ex:ann ex:friend ex:ben, ex:cat ; ex:ids ex:ben }`);
+  });
+
+  /** Both forms, over HTTP. */
+  const targets = async () => {
+    const { LincdServerProxy } = await import('@_linked/server-utils/utils/LincdServerProxy');
+    const proxy: any = LincdServerProxy.getFromURI(base);
+    jest.spyOn(Server, 'call').mockImplementation((pkg: any, options: any, ...args: unknown[]) =>
+      proxy.call(pkg, { ...options, headers: { Authorization: 'Bearer alice' } }, ...args),
+    );
+    return [remote, new RemoteDataset()];
+  };
+
+  it('paths that share a node', async () => {
+    const query = P.select((p: any) => [p.friends.as('x'), p.ids.as('x')]);
+    const direct = await query.exec(store);
+    expect(direct).toHaveLength(1);
+    for (const target of await targets()) expect(await query.exec(target)).toEqual(direct);
+  });
+
+  it('a query extension: listed once it is registered, and refused by a store without it', async () => {
+    expect(remote.supports).not.toContain('e2earea');
+    registerQueryExtension(extension as any);
+    expect(remote.supports).toContain('e2earea');
+    const json = { ...P.select((p: any) => p.name).toJSON(), where: ['>', ['e2earea.of', '5'], 2] };
+    const query: any = fromJSON(json as any);
+    const refused = await caught(query.exec(remote));
+    expect(refused).toMatchObject({ status: 501, code: 'unsupported-query-feature' });
+    Object.defineProperty(store, 'supports', { value: [...ALL_QUERY_FEATURES, 'e2earea'], configurable: true });
+    expect(await query.exec(remote)).toHaveLength(3);
+  });
+
+  it('a literal of another datatype, read, compared and written', async () => {
+    registerQueryExtension(extension as any);
+    for (const target of await targets()) {
+      const row = await R.select((r: any) => [r.code, r.area]).for(NS + 'r1').exec(target);
+      expect(row.code).toBeInstanceOf(TypedLiteral);
+      expect(row.code.sameTerm(code('A-1'))).toBe(true);
+      expect(row.area).toBeInstanceOf(Area);
+      expect(await R.select().where((r: any) => r.code.equals(code('A-1'))).exec(target)).toHaveLength(1);
+      expect(await R.select().where((r: any) => r.code.equals(code('A-2'))).exec(target)).toHaveLength(0);
+      const made = await R.create({ title: 'New', code: code('B-1') }).exec(target);
+      expect(made.code).toBeInstanceOf(TypedLiteral);
+      const held = await R.select((r: any) => r.code).for(made.id).exec(store);
+      expect(held.code.sameTerm(code('B-1'))).toBe(true);
+    }
+  });
+});
+
+describe('a write or commit without a clear answer', () => {
+  const transaction = (target: RemoteDataset) =>
+    new (LinkedStorage.begin().constructor as any)({
+      datasetFor: () => target,
+      readQuery: (q: any) => target.readQuery(q),
+      createQuery: (q: any) => target.createQuery(q),
+      updateQuery: (q: any) => target.updateQuery(q),
+      deleteQuery: (q: any) => target.deleteQuery(q),
+    });
+  const names = async (held: InMemoryDataset) => (await P.select((p: any) => p.name).exec(held)).map((r: any) => r.name);
+
+  /** Without `url`, over HTTP to the same server. */
+  const withoutUrl = async () => {
+    const { LincdServerProxy } = await import('@_linked/server-utils/utils/LincdServerProxy');
+    const proxy: any = LincdServerProxy.getFromURI(base);
+    jest.spyOn(Server, 'call').mockImplementation((pkg: any, options: any, ...args: unknown[]) =>
+      proxy.call(pkg, { ...options, headers: { Authorization: 'Bearer alice' } }, ...args),
+    );
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    return new RemoteDataset();
+  };
+
+  it.each([
+    ['502', () => new Response('Bad Gateway', { status: 502 })],
+    ['an empty 200', () => new Response('', { status: 200 })],
+    ['no answer', () => { throw new TypeError('fetch failed'); }],
+  ])('%s to a commit that was carried out: the state is unknown, and it is sent once', async (_name, answer) => {
+    for (const make of [async () => remote, withoutUrl]) {
+      const held = new InMemoryDataset();
+      LinkedStorage.setDefaultDataset(held);
+      const target = await make();
+      await target.init();
+      const tx = transaction(target);
+      await P.create({ name: 'Zoe' }).exec(tx);
+      let commits = 0;
+      const real = globalThis.fetch;
+      const spy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init: any) => {
+        const res = await real(input, init);
+        if (!String(input).endsWith('/commit')) return res;
+        commits++;
+        return answer();
+      });
+      const err = await caught(tx.commit());
+      spy.mockRestore();
+      expect(isOutcomeUnknown(err)).toBe(true);
+      expect(tx.state).toBe('unknown');
+      expect(commits).toBe(1);
+      expect(await names(held)).toEqual(['Zoe']);
+    }
+  });
+
+  it('a commit the server refuses is rolled back', async () => {
+    LinkedStorage.setDefaultDataset(new InMemoryDataset());
+    for (const make of [async () => remote, withoutUrl]) {
+      const target = await make();
+      await target.init();
+      const tx = transaction(target);
+      await P.create({ name: 'Zoe' }).exec(tx);
+      const real = target.commit.bind(target);
+      target.commit = () => real('gone');
+      const err = await caught(tx.commit());
+      delete (target as any).commit;
+      expect(isOutcomeUnknown(err)).toBe(false);
+      expect(tx.state).toBe('rolledBack');
+    }
+  });
+
+  it("the server says so when its own store gave no clear answer, and not when that store refused", async () => {
+    const lost = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    for (const make of [async () => remote, withoutUrl]) {
+      const held = new InMemoryDataset();
+      LinkedStorage.setDefaultDataset(held);
+      const target = await make();
+      await target.init();
+      // a write
+      jest.spyOn(held, 'createQuery').mockRejectedValueOnce(lost);
+      const write = await caught(P.create({ name: 'Zoe' }).exec(target));
+      expect(write).toMatchObject({ status: 500, code: 'outcome-unknown' });
+      expect(isOutcomeUnknown(write)).toBe(true);
+      expect(write.message).not.toContain('socket');
+      jest.spyOn(held, 'createQuery').mockRejectedValueOnce(new Error('refused'));
+      expect(isOutcomeUnknown(await caught(P.create({ name: 'Zoe' }).exec(target)))).toBe(false);
+      // a commit
+      const tx = transaction(target);
+      await P.create({ name: 'Zoe' }).exec(tx);
+      jest.spyOn(held, 'commit').mockRejectedValueOnce(lost);
+      expect(await caught(tx.commit())).toMatchObject({ code: 'outcome-unknown' });
+      expect(tx.state).toBe('unknown');
     }
   });
 });

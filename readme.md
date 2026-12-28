@@ -366,10 +366,12 @@ semantics are under [Error semantics](#error-semantics). `token` is ignored.
   reference (`{"@ctx": …}`, 400): its contexts are not the caller's. Only what is sent changes; the
   query and its `toJSON()` keep the reference. Without a value nothing is sent: a select resolves
   `null`, as with any store; a write, a count and an ask reject with core's
-  `UnresolvedContextError` (a count or ask *of* that node resolves `0` or `false`). A property of a
-  context (`getQueryContext('user').name`) is refused before it is sent: read the value first and
-  use it in the query. Core keeps contexts per process, not per request, so a backend that serves
-  several users passes the user's id in the query instead.
+  `UnresolvedContextError` (a count or ask *of* that node resolves `0` or `false`). A path of a
+  context (`getQueryContext('user', Person).bestFriend.name`) goes along as a path of that node
+  (`{"@id": "<iri>", "@path": "bestFriend.name"}`): the server reads it in the query itself, from the
+  store the query routes to, under the rules of every shape on the path. The node has to be an
+  instance of the stated shape in that store, else it has no value. Core keeps contexts per process,
+  not per request, so a backend that serves several users passes the user's id in the query instead.
 - A triples or terms read and a delete without a shape (`Shape.delete(ids)`) are refused without
   being sent: the server has no access rule for them, and answers 400.
 - The server's `readQuery` checks a read under the access rule of its kind, read from the body
@@ -427,9 +429,11 @@ semantics are under [Error semantics](#error-semantics). `token` is ignored.
   ```
 - Errors, each carrying `url` (the base), `status` (0 when no HTTP answer came back) and `code`
   and `detail` (the error body's `code` and `error`, when the server sent them). Messages name the
-  url and the method, never the token. A write whose answer did not arrive may have been carried
-  out; only a read tells. That holds for `commit` too, also when core's transaction then says
-  `rolledBack` ([backlog 010](docs/backlog/010-commit-without-a-clear-answer.md)).
+  url and the method, never the token. A write or commit whose answer did not arrive may have been
+  carried out; only a read tells. `isOutcomeUnknown(err)` from `@_linked/core/utils/outcomeUnknown`
+  says so for both forms, and a transaction's `state` is then `'unknown'`. When the server's own
+  store gave it no clear answer, it answers 500 with the code `outcome-unknown` (exported as
+  `OUTCOME_UNKNOWN`), which counts as unknown too.
 
   | Answer | Error |
   | --- | --- |
@@ -464,7 +468,8 @@ POST /call/@_linked/server/<x>Query          {"args": [<query.toJSON(), with "tx
 - **`RemoteDataset`** declares `'transactions'` in `supports` only after a `ping` that listed
   them (both forms), so a server that does not hold them is never sent a txId; until then core
   warns once per store and runs a transaction's queries directly. `beginTransaction()`,
-  `commit(txId)` and `rollback(txId)` post to the methods of the same names, never retried.
+  `commit(txId)` and `rollback(txId)` post to the methods of the same names, never sent twice
+  (nor is any write, in either form).
 - **The server** holds transactions only when every dataset `LinkedStorage` routes to declares
   `'transactions'` (`ping` says so). It answers a txId of its own and keeps a core `Transaction`
   for it, which opens a transaction in each store a query of it routes to (a second store gets

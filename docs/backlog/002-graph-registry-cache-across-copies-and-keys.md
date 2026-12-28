@@ -60,7 +60,7 @@ in `two-copies-built.test.ts` (core backlog 060). Fix with core's.
   record class; core's record builder (`graphRecords.ts`) throws a plain `Error`, so the plane
   answers 500, not 400. Needs core to brand those errors (`GraphQueryError` with a new code) or
   to check them in `parseGraphQuery`.
-- **No-url form over HTTP loses the code.** server-utils' `Server.call` builds its
+- **No-url form over HTTP loses the code.** *Solved with server-utils 3 (report 033).* server-utils' `Server.call` builds its
   `ServerCallError` from `{error}` only, so a browser's `RemoteDataset` sees a graph refusal as
   its status (501 still maps to `unsupported-query-kind`). Unreachable today: graph statics are
   server-only. Reachable since report 032: a grouped select the backend's store does not support is

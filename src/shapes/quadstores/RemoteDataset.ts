@@ -5,8 +5,8 @@ import { Server } from '@_linked/server-utils/utils/Server';
 import type { CallContext } from '@_linked/server-utils/utils/CallContext';
 import type { IDataset } from '@_linked/core/interfaces/IDataset';
 import type { QueryFeature } from '@_linked/core/queries/queryFeatures';
-import { CONTEXT_REF_KEY, resolveContextId } from '@_linked/core/queries/ContextRef';
-import { UnresolvedContextError } from '@_linked/core/queries/QueryContext';
+import { fillQueryContexts } from '@_linked/core/queries/ContextRef';
+import { queryExtensionNames } from '@_linked/core/extensions/queryExtensions';
 import type { SelectQuery } from '@_linked/core/queries/SelectQuery';
 import type { CountQuery } from '@_linked/core/queries/CountQuery';
 import type { AskQuery } from '@_linked/core/queries/AskQuery';
@@ -197,6 +197,19 @@ type Method =
  */
 export const UNSUPPORTED_QUERY_FEATURE = 'unsupported-query-feature';
 
+/**
+ * The code (with status 500) of a write or commit that the store behind the data server gave no clear
+ * answer to: it may have been carried out. `RemoteDataset` marks the error `outcomeUnknown`, so core's
+ * `isOutcomeUnknown` and the state of a transaction say so here too.
+ */
+export const OUTCOME_UNKNOWN = 'outcome-unknown';
+
+/** Mark an error the data server sent with {@link OUTCOME_UNKNOWN} for core's `isOutcomeUnknown`. */
+function withOutcome<E>(err: E): E {
+  if ((err as { code?: unknown } | null)?.code === OUTCOME_UNKNOWN) Object.assign(err as object, { outcomeUnknown: true });
+  return err;
+}
+
 /** The refusal codes a data server sends back for a graph query (`{error, code}`). */
 const GRAPH_REFUSAL_CODES: ReadonlySet<string> = new Set<GraphQueryErrorCode>([
   'unsupported-query-kind',
@@ -228,49 +241,6 @@ function graphQueryFailure(err: unknown, query: GraphQuery): unknown {
   return refusal;
 }
 
-/** The places of an envelope that hold a node's bare IRI; everywhere else a node is `{"@id": iri}`. */
-const IRI_PLACES: ReadonlySet<string> = new Set(['subject', 'subjects', 'targetId', 'ids']);
-
-/**
- * A query's DSL-JSON with every query-context reference (`{"@ctx": "user"}`) replaced by the node
- * the context stands for in this process, now, as a store called here resolves it when it lowers
- * the query. The data server refuses a reference: its contexts are its own, not the caller's.
- *
- * A context without a value throws core's `UnresolvedContextError`, so nothing is sent: a select
- * then answers `null` ("not ready"), a count, an ask and a write reject. A property read off a
- * context (`{"@ctx": …, "@path": …}`) has no form without the context, and is refused.
- *
- * Core writes a context without a value in `{remove}` or `.forAll` as `null`, without its name. Sent
- * on, the removal would do nothing and look done, so that is unresolved too.
- */
-function withContextValues(json: unknown): unknown {
-  const known = (key: string, value: unknown) => {
-    if (Array.isArray(value) && value.some((id) => id === null || id === undefined)) {
-      throw new UnresolvedContextError(`<unknown, in ${key}>`);
-    }
-  };
-  const fill = (value: unknown, bareIri: boolean): unknown => {
-    if (Array.isArray(value)) return value.map((item) => fill(item, bareIri));
-    if (!value || typeof value !== 'object') return value;
-    if (Object.prototype.hasOwnProperty.call(value, CONTEXT_REF_KEY)) {
-      const { [CONTEXT_REF_KEY]: name, '@path': path } = value as Record<string, string>;
-      if (path !== undefined) {
-        throw new Error(
-          `RemoteDataset: this query reads "${path}" of the query context "${name}", which the data server ` +
-            'cannot do: its contexts are its own. Read the value first and use it in the query.',
-        );
-      }
-      const id = resolveContextId(name, true);
-      return bareIri ? id : { '@id': id };
-    }
-    known('@remove', (value as Record<string, unknown>)['@remove']);
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, fill(item, false)]));
-  };
-  if (!json || typeof json !== 'object') return json;
-  known('subjects', (json as Record<string, unknown>).subjects);
-  return Object.fromEntries(Object.entries(json).map(([key, item]) => [key, fill(item, IRI_PLACES.has(key))]));
-}
-
 /** The portable names a remote store expands from its own registry cache, with their record class. */
 const REGISTRY_EXPANDED: ReadonlyMap<string, string> = new Map([
   [graphs.allOntologies, OntologyGraph.targetClass.id],
@@ -278,7 +248,13 @@ const REGISTRY_EXPANDED: ReadonlyMap<string, string> = new Map([
 ]);
 
 /** The features every query may use, whatever the server's stores hold (see `supports`). */
-const SENT_FEATURES: readonly QueryFeature[] = Object.freeze(['ask', 'groupBy', 'min', 'max'] as const);
+const SENT_FEATURES: readonly QueryFeature[] = Object.freeze([
+  'ask',
+  'groupBy',
+  'min',
+  'max',
+  'sharedNodes',
+] as const);
 
 let nextRegistryKey = 0;
 
@@ -364,7 +340,8 @@ export class RemoteDataset implements IDataset {
   }
 
   /**
-   * What the server is sent: asks, grouped selects, and min and max, always. Whether the store
+   * What the server is sent: asks, grouped selects, min and max, paths that share a node, and every
+   * query extension registered in this process (read each time: a package may register late). Whether the store
    * behind it can run such a query, that server checks on the store the query routes to; it refuses
    * one it cannot with {@link UNSUPPORTED_QUERY_FEATURE}, never by leaving the feature out.
    * `'transactions'` only once the server's `ping` listed them. Not `'triples'`, `'triplesTerms'`
@@ -372,7 +349,8 @@ export class RemoteDataset implements IDataset {
    * none.
    */
   get supports(): readonly QueryFeature[] {
-    return this.serverHoldsTransactions ? [...SENT_FEATURES, 'transactions'] : SENT_FEATURES;
+    const features = [...SENT_FEATURES, ...(queryExtensionNames() as QueryFeature[])];
+    return this.serverHoldsTransactions ? [...features, 'transactions'] : features;
   }
 
   /** Begin a store transaction on the server; resolves its txId. */
@@ -444,7 +422,10 @@ export class RemoteDataset implements IDataset {
 
   // Queries serialize to DSL-JSON for the wire: the live (closed) query can't cross a call
   // as-is, so we ship `toJSON()` and the server's generic provider rehydrates it with
-  // `fromJSON()`. Query contexts are filled in on the way (see `withContextValues`).
+  // `fromJSON()`. Query contexts are filled in on the way, with this
+  // process's value now: the server refuses a reference, whose contexts are its own. One without a
+  // value throws core's `UnresolvedContextError`, so nothing is sent: a select then answers `null`
+  // ("not ready"), a count, an ask and a write reject.
 
   /**
    * A select, count or ask, posted to the server's one read method, `readQuery`; the server
@@ -458,7 +439,7 @@ export class RemoteDataset implements IDataset {
       case 'count':
       case 'ask': {
         const live = query as SelectQuery | CountQuery | AskQuery;
-        return this.call<ReadResult<Q>>('readQuery', await this.withReadGraphs(withContextValues(live.toJSON())));
+        return this.call<ReadResult<Q>>('readQuery', await this.withReadGraphs(fillQueryContexts(live.toJSON())));
       }
       case 'triples':
       case 'triples_terms':
@@ -469,15 +450,15 @@ export class RemoteDataset implements IDataset {
   }
 
   async updateQuery(query: UpdateQuery): Promise<UpdateResult> {
-    return this.call('updateQuery', withContextValues(query.toJSON()));
+    return this.call('updateQuery', fillQueryContexts(query.toJSON()));
   }
 
   async createQuery(query: CreateQuery): Promise<CreateResult> {
-    return this.call('createQuery', withContextValues(query.toJSON()));
+    return this.call('createQuery', fillQueryContexts(query.toJSON()));
   }
 
   async deleteQuery(query: DeleteQuery): Promise<DeleteResponse> {
-    return this.call('deleteQuery', withContextValues(query.toJSON()));
+    return this.call('deleteQuery', fillQueryContexts(query.toJSON()));
   }
 
   /**
@@ -595,20 +576,31 @@ export class RemoteDataset implements IDataset {
    * provider on the backend) rejects with a `ServerCallError` carrying the
    * status and the server's message instead of reading as an empty result.
    * Whatever a successful call returns, `undefined` included, resolves as is.
+   * Only a read is sent again after a lost connection: a write or a commit may have been
+   * carried out, and a second commit would be refused as unknown.
    */
-  private callBackend<T>(method: string, ...args: unknown[]): Promise<T> {
+  private async callBackend<T>(method: string, ...args: unknown[]): Promise<T> {
     // The PACKAGE form, not the shape form. It posts to
     // `/call/<packageName>/<method>` with a body of `{args}` only — no `shapeURI`,
     // no `instanceNode` — and the backend answers from this package's generic
     // provider without resolving or instantiating any Shape.
-    return Server.call(packageName, { method, rejectOnError: true }, ...args);
+    const sentOnce = method !== 'readQuery' && method !== 'ping';
+    try {
+      return await Server.call(
+        packageName,
+        { method, rejectOnError: true, ...(sentOnce ? { retry: false } : {}) },
+        ...args,
+      );
+    } catch (err) {
+      throw withOutcome(err);
+    }
   }
 
   /**
    * The url form: one POST to `{url}/call/@_linked/server/<method>`. Resolves the parsed
    * body (`null` is a valid result: a method that returned `undefined`), read with `JSONParser`,
-   * the counterpart of the `JSONWriter` the server answers with, so a date is a `Date` as in the
-   * no-url form. Messages name the url and the method, never the token.
+   * the counterpart of the `JSONWriter` the server answers with, so a date is a `Date`, and a
+   * literal of another datatype a `TypedLiteral`, as in the no-url form. Messages name the url and the method, never the token.
    */
   private async post(method: Method, args: unknown[]): Promise<unknown> {
     const base = this.url ?? '';
@@ -665,7 +657,7 @@ export class RemoteDataset implements IDataset {
     let isJson = false;
     if (text) {
       try {
-        body = JSONParser.parse(text);
+        body = JSONParser.parse(text, { typedLiterals: true });
         isJson = true;
       } catch {
         body = text;
@@ -709,6 +701,6 @@ export class RemoteDataset implements IDataset {
     if (method === 'ping' && (PING_UNREACHABLE_STATUSES.has(response.status) || !isJson)) {
       throw new RemoteDatasetUnreachableError(message, base, response.status, code, serverMessage);
     }
-    throw new RemoteDatasetError(message, base, response.status, code, serverMessage);
+    throw withOutcome(new RemoteDatasetError(message, base, response.status, code, serverMessage));
   }
 }
