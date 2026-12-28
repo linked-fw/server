@@ -427,7 +427,7 @@ describe('query contexts', () => {
   const BEN = NS + 'ben';
   const CAT = NS + 'cat';
   const user = () => getQueryContext('e2eUser') as any;
-  const setUser = (id?: string) => setQueryContext('e2eUser', id ? { id } : null, Person);
+  const setUser = (id?: string) => setQueryContext('e2eUser', id ? { id } : undefined, Person);
   const names = (rows: any) => rows.map((r: any) => r.name).sort();
 
   /** What the server was sent, so a value of its own context could not have been used. */
@@ -527,7 +527,7 @@ describe('query contexts', () => {
     expect(names(await P.select((p: any) => p.name).exec(held))).toEqual(['Anna']);
   });
 
-  it('sends nothing without a value, and answers as a store called directly', async () => {
+  it('sends the name without a value; the server does not use its own, and the answer is that of a store called directly', async () => {
     setUser();
     const where = P.select((p: any) => p.name).where((p: any) => p.friends.equals(user()));
     const reads = {
@@ -567,12 +567,15 @@ describe('query contexts', () => {
       removeValue: unresolved,
     };
     for (const [name, query] of Object.entries(reads)) {
-      expect([name, await outcome(query, remote)]).toEqual([name, expected[name]]);
-      expect([name, await outcome(query, store)]).toEqual([name, expected[name]]);
+      for (const target of [remote, store]) {
+        setUser(); // the request before set the one of the server
+        expect([name, await outcome(query, target)]).toEqual([name, expected[name]]);
+      }
     }
-    // `.forAll` is resolved when the query is written; not ready, so null
+    setUser();
     expect(await P.select((p: any) => p.name).forAll([user()]).exec(remote)).toBe(null);
-    expect(bodies).toEqual([]);
+    expect(bodies.length).toBeGreaterThan(8);
+    for (const body of bodies) expect(JSON.stringify(body)).toContain('{"@ctx":"e2eUser"}');
   });
 
   it('a path of a context is read with the query, for the node it stands for when sent, in both forms', async () => {
@@ -600,18 +603,17 @@ describe('query contexts', () => {
       expect(JSON.stringify(bodies)).not.toContain('@ctx');
       jest.mocked(globalThis.fetch).mockRestore();
     }
-    // without a value nothing is sent
     setUser();
-    const bodies = sent();
+    sent();
     expect(await equal.exec(remote)).toBe(null);
+    setUser();
     await expect(update.exec(remote)).rejects.toBeInstanceOf(UnresolvedContextError);
-    expect(bodies).toEqual([]);
   });
 
-  it('the server still refuses a reference, also when a context of that name is set there', async () => {
+  it('the server does not answer for a name that is only set in its process', async () => {
     setUser(ANN);
     const json = P.select((p: any) => p.name).where((p: any) => p.friends.equals(user())).toJSON();
-    await expect((remote as any).call('readQuery', json)).rejects.toMatchObject({ status: 400 });
+    expect(await (remote as any).call('readQuery', json)).toBe(null);
     expect(store.ran).toBe(0);
   });
 });

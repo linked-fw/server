@@ -361,17 +361,20 @@ semantics are under [Error semantics](#error-semantics). `token` is ignored.
   to. One that does not declare the feature is not asked: the answer is 501 with the code
   `unsupported-query-feature` (exported as `UNSUPPORTED_QUERY_FEATURE`) and a message that names the
   feature. A server whose store is a `RemoteDataset` itself passes that refusal on.
-- **Query contexts** (`getQueryContext('user')`) are filled in when the query is sent, in both
-  forms, with the value they have in the caller's process at that moment. The server refuses a
-  reference (`{"@ctx": …}`, 400): its contexts are not the caller's. Only what is sent changes; the
-  query and its `toJSON()` keep the reference. Without a value nothing is sent: a select resolves
-  `null`, as with any store; a write, a count and an ask reject with core's
-  `UnresolvedContextError` (a count or ask *of* that node resolves `0` or `false`). A path of a
-  context (`getQueryContext('user', Person).bestFriend.name`) goes along as a path of that node
-  (`{"@id": "<iri>", "@path": "bestFriend.name"}`): the server reads it in the query itself, from the
-  store the query routes to, under the rules of every shape on the path. The node has to be an
-  instance of the stated shape in that store, else it has no value. Core keeps contexts per process,
-  not per request, so a backend that serves several users passes the user's id in the query instead.
+- **Query contexts** (`getQueryContext('user')`) that have a value in the caller's process are filled in
+  when the query runs, in both forms. The query and its `toJSON()` keep the reference. One that is `null`
+  there is nobody, and the query is not sent. The name of one that was never set, or set to `undefined`, is
+  sent, and the server fills it in for its caller, see
+  [Who a query context is](#who-a-query-context-is). When it is nobody, here or there, a select answers
+  `null`; a write, a count and an ask reject with core's `UnresolvedContextError` (a count or ask *of*
+  that node resolves `0` or `false`). A path of a context (`getQueryContext('user', Person).bestFriend.name`)
+  goes along as a path of that node: the server reads it in the query itself, from the store the query
+  routes to, under the rules of every shape on the path. The node has to be an instance of the stated
+  shape in that store, else it has no value.
+- A backend that queries a data server (`url`) sends such a name only with the user's token. Without one
+  the data server knows just the backend itself, and would answer with that account's data, so the
+  query is an `UnresolvedContextError` and is not sent. This holds in every call the server handles and in
+  `runAsSystem`; a script outside any call is its own user.
 - A triples or terms read and a delete without a shape (`Shape.delete(ids)`) are refused without
   being sent: the server has no access rule for them, and answers 400.
 - The server's `readQuery` checks a read under the access rule of its kind, read from the body
@@ -486,6 +489,39 @@ POST /call/@_linked/server/<x>Query          {"args": [<query.toJSON(), with "tx
   rolls that transaction back. A store's own refusal is passed back as for any failed query.
 - A forwarder of its own (a gateway) does the same: it lists `'transactions'` only when the store
   it forwards to does, and never runs a query that carries a txId outside its transaction.
+
+### Who a query context is
+
+A client can use `getQueryContext('user', Person)` without knowing who that is: the query names the context,
+and the server fills it in. With `@_linked/auth` nothing has to be set up: it sets `user` (the person) and
+`userAccount` for each request it knows the user of. Without it, one line in the app's `backend.ts`:
+
+```ts
+import { setQueryContext } from '@_linked/core/queries/QueryContext';
+import { currentRequest } from '@_linked/server-utils/utils/CallContext';
+
+setQueryContext('user', () => currentRequest()?.linkedAuth?.user ?? null, Person);
+```
+
+The function answers a node, its IRI, or `null` for nobody; it may be async. `linkedAuth` is what your own
+middleware put on the request. It is asked once for each query that uses the name, by a client or by the
+backend itself, before the access rules, which see the node.
+
+- **Only two things answer a client:** a function set at boot, and what `setQueryContext` set during that
+  request. A plain node set at boot does not: it is for queries outside requests, such as jobs. What is set
+  during a request holds for that request only.
+- **The frontend sets nothing.** After signing in or out it calls `setQueryContext('user', undefined)`: its
+  live queries that use the name run again. Not `null`: that says the frontend knows it is nobody, and its
+  queries are no longer sent.
+- **It is no access rule.** A client can send another id in place of the name, and can use, and so learn,
+  any node that answers. What a user may read or write belongs in the store's `withAccess` rules.
+- Without a value a select answers `null`. A count, an ask and a write are refused with 409 and the code
+  `query-context-unresolved` (exported as `CONTEXT_UNRESOLVED`), which `RemoteDataset` turns into core's
+  `UnresolvedContextError`. It is the same answer for a name nobody has ever set. A transaction stays open.
+- A function that fails is a 500. Its error is in the server's log only, as is that of a query a context was
+  filled in for: the client is not told which node a name stands for, except by the data it may read.
+- Call `setQueryContext` for all requests while the server boots, not in a module that a request loads first:
+  there it would hold for that request only.
 
 ### Shape catalog per request
 

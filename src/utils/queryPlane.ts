@@ -105,7 +105,7 @@ export function setQueryCatalogResolver(resolver: QueryCatalogResolver | undefin
 }
 
 /** A live builder passed by backend code (never a plain object from JSON). */
-function isLiveBuilder(query: any): boolean {
+export function isLiveBuilder(query: any): boolean {
   return (
     !!query &&
     typeof query === 'object' &&
@@ -145,12 +145,9 @@ export async function resolveQueryCatalog(query: unknown): Promise<ShapeCatalog 
  * So does a delete with `keepIncoming: true` (core's `refuseKeepIncoming`): it leaves links to a
  * deleted node in place, which only backend code may do, by passing a live builder.
  *
- * A query-context reference (`{"@ctx": "user"}`) also answers 400. Core
- * resolves one at lowering time against a process-wide context map, which on a
- * server holds whatever some code last set there, not the caller's identity,
- * and lowering runs twice (once for the access check, once in the store), so
- * the two could even resolve it differently. A query built from client JSON
- * names its nodes by id.
+ * A query-context reference (`{"@ctx": "user"}`) also answers 400: core would
+ * resolve it when it lowers, with a value of this server and not the caller's.
+ * Those this server does fill in are nodes by now (see `withQueryContexts`).
  *
  * Without context references, lowering a rehydrated builder is a pure function
  * of the builder (closed and never mutated after `fromJSON`) and its shape
