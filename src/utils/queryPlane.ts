@@ -37,15 +37,15 @@ import { lower } from '@_linked/core/queries/lower';
 import { assertQuerySupported } from '@_linked/core/queries/queryDispatch';
 import { readKindOf, readKindOfJSON, type ReadKind } from '@_linked/core/queries/readQuery';
 import { isLinkedError } from '@_linked/core/utils/linkedError';
+import { isOutcomeUnknown } from '@_linked/core/utils/outcomeUnknown';
 import { LinkedStorage } from '@_linked/core/utils/LinkedStorage';
 import type { ShapeCatalog } from '@_linked/core/utils/ShapeCatalog';
-import { catalogOf, getShapeClass, withShapeCatalog } from '@_linked/core/utils/ShapeClass';
 import {
   checkQueryAccess,
   type QueryOperation,
 } from '@_linked/server-utils/utils/QueryAccess';
 import { ServerCallError } from '@_linked/server-utils/utils/ServerCallError';
-import { RemoteDatasetError, UNSUPPORTED_QUERY_FEATURE } from '../shapes/quadstores/RemoteDataset.js';
+import { OUTCOME_UNKNOWN, RemoteDatasetError, UNSUPPORTED_QUERY_FEATURE } from '../shapes/quadstores/RemoteDataset.js';
 import { getRawQueriesMode } from './rawQueries.js';
 import { getRpcExposureMode } from './rpcExposure.js';
 import { sharedState } from '@_linked/core/utils/sharedState';
@@ -273,10 +273,7 @@ export async function authorizeGenericQuery(
 function assertStoreSupports(builder: any): void {
   const shape = builder?.shape?.id;
   if (typeof shape !== 'string') return;
-  // Resolved in the query's catalog, as `LinkedStorage` routes it.
-  const store = withShapeCatalog(catalogOf(builder), () =>
-    LinkedStorage.getDatasetForShapeClass(getShapeClass(shape))
-  );
+  const store = LinkedStorage.getDatasetForQuery(builder);
   if (!store) return;
   try {
     assertQuerySupported(store, builder);
@@ -373,7 +370,20 @@ export function featureCallError(err: unknown): unknown {
   return err;
 }
 
+/**
+ * A write or commit the store gave no clear answer to, as the answer the caller gets: 500 with
+ * {@link OUTCOME_UNKNOWN}. As a bare 500 the caller would take it for a refusal, and write again. Not a
+ * 502 or 504, which some clients send again. Any other error is returned as is.
+ */
+export function outcomeCallError(err: unknown): unknown {
+  if (!isOutcomeUnknown(err)) return err;
+  return Object.assign(
+    callError(500, OUTCOME_UNKNOWN, 'The store gave no clear answer: this may have been carried out. Read before you write again.', err),
+    { outcomeUnknown: true }
+  );
+}
+
 /** A `ServerCallError` with a `code`, which the call route sends as `{error, code}`. */
 function callError(status: number, code: string, message: string, cause: unknown): ServerCallError {
-  return Object.assign(new ServerCallError(status, message, { cause }), { code });
+  return new ServerCallError(status, message, { cause, code, detail: message });
 }

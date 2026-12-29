@@ -65,7 +65,7 @@ export function transactionCallError(err: unknown): unknown {
         : undefined;
   if (status === undefined) return err;
   const error = err as Error & { code: string };
-  return Object.assign(new ServerCallError(status, error.message, { cause: err }), { code: error.code });
+  return new ServerCallError(status, error.message, { cause: err, code: error.code, detail: error.message });
 }
 
 /**

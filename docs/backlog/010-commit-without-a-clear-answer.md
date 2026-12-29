@@ -1,14 +1,18 @@
 ---
 summary: >
-  A commit whose answer is lost (cut off, 502, 504, an empty body) may have been carried out, but
-  core's `Transaction` reports it as `rolledBack`. Recommended: core gives such a commit a state of
-  its own. Without a `url`, `Server.call` even reads an empty 200 as success.
+  Solved with core 5 (report 033). A commit whose answer is lost (cut off, 502, 504, an empty body)
+  may have been carried out, but core's `Transaction` reported it as `rolledBack`. It is `'unknown'`
+  now, in both forms.
 packages: [core, server-utils, server]
 ---
 
 # 010 — A commit without a clear answer is reported as rolled back
 
 Source: core backlog 121, findings 88 and 89; report 032.
+
+**Solved** by option 2, in core 5 (`isOutcomeUnknown`, state `'unknown'`), `Server.call` of
+server-utils 3 and [report 033](../reports/033-core-5.md). The text below is as it was. Option 3 stays
+open for an app that needs to know how the commit ended.
 
 ## Problem
 

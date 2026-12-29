@@ -413,6 +413,10 @@ describe('query-context references on the generic plane', () => {
       updateValue: Person.update({ secret: getQueryContext(CTX) }).for('http://ex/p1').toJSON(),
       create: Person.create({ name: 'x', friends: [getQueryContext(CTX)] }).toJSON(),
       delete: Person.delete(getQueryContext(CTX)).toJSON(),
+      path: Person.select((p: any) => p.name).where((p: any) => p.name.equals(getQueryContext(CTX, Person).name)).toJSON(),
+      quantifier: Person.select((p: any) => p.name)
+        .where(() => getQueryContext(CTX, Person).friends.some((f: any) => f.name.equals('x')))
+        .toJSON(),
     };
     setQueryContext(CTX, { id: 'http://ex/someone-else' }, RpcPerson as any);
   });
@@ -430,6 +434,8 @@ describe('query-context references on the generic plane', () => {
     const q = queries();
     const cases: [string, unknown][] = [
       ['readQuery', q.select],
+      ['readQuery', q.path],
+      ['readQuery', q.quantifier],
       ['updateQuery', q.update],
       ['updateQuery', q.updateValue],
       ['createQuery', q.create],
@@ -447,6 +453,8 @@ describe('query-context references on the generic plane', () => {
     const q = queries();
     const cases: [string, unknown][] = [
       ['select', q.select],
+      ['select', q.path],
+      ['select', q.quantifier],
       ['update', q.update],
       ['update', q.updateValue],
       ['create', q.create],
