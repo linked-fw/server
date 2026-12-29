@@ -429,7 +429,12 @@ describe('query-context references on the generic plane', () => {
     }
   });
 
-  it('refuses them with 400 on /call before anything runs, in warn mode', async () => {
+  /** As for a name nobody ever set: a select is `null`, a write is refused. */
+  const unknownHere = (res: { status: number; json: any }) => [res.status, res.json?.code ?? res.json];
+  const NOT_READY = [200, null];
+  const REFUSED = [409, 'query-context-unresolved'];
+
+  it('does not answer them on /call, and nothing runs, in warn mode', async () => {
     const base = await listen(makeLinkedServer());
     const q = queries();
     const cases: [string, unknown][] = [
@@ -443,12 +448,12 @@ describe('query-context references on the generic plane', () => {
     ];
     for (const [method, json] of cases) {
       const res = await call(base, '@_linked/server', method, [json], ME);
-      expect([method, res.status]).toEqual([method, 400]);
+      expect([method, ...unknownHere(res)]).toEqual([method, ...(method === 'readQuery' ? NOT_READY : REFUSED)]);
     }
     expect(ds.sparql).toHaveLength(0);
   });
 
-  it('refuses them with 400 on /api/*', async () => {
+  it('does not answer them on /api/*', async () => {
     const base = await listen(makeLinkedServer());
     const q = queries();
     const cases: [string, unknown][] = [
@@ -462,19 +467,19 @@ describe('query-context references on the generic plane', () => {
     ];
     for (const [route, json] of cases) {
       const res = await post(`${base}/api/${route}`, { query: json }, ME);
-      expect([route, res.status]).toEqual([route, 400]);
+      expect([route, ...unknownHere(res)]).toEqual([route, ...(route === 'select' ? NOT_READY : REFUSED)]);
     }
     expect(ds.sparql).toHaveLength(0);
   });
 
-  it('refuses a marker nested in a where clause or hand-written JSON', async () => {
+  it('does not answer a marker nested in a where clause or hand-written JSON', async () => {
     const base = await listen(makeLinkedServer());
     const plain = Person.select((p: any) => p.name).for('http://ex/p1').toJSON();
     expect(containsContextRef(plain)).toBe(false);
     const nested = { ...plain, where: { and: [{ '@id': 'http://ex/a' }, [{ '@ctx': CTX }]] } };
     expect(containsContextRef(nested)).toBe(true);
-    expect((await call(base, '@_linked/server', 'readQuery', [nested], ME)).status).toBe(400);
-    expect((await post(`${base}/api/select`, { query: nested }, ME)).status).toBe(400);
+    expect(unknownHere(await call(base, '@_linked/server', 'readQuery', [nested], ME))).toEqual(NOT_READY);
+    expect(unknownHere(await post(`${base}/api/select`, { query: nested }, ME))).toEqual(NOT_READY);
     expect(ds.sparql).toHaveLength(0);
   });
 

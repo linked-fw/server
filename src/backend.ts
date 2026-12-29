@@ -29,6 +29,7 @@ import {
   transactionCaller,
   transactions,
 } from './utils/serverTransactions.js';
+import { withQueryContexts } from './utils/receivedContexts.js';
 import path from 'path';
 import fs from 'fs/promises';
 
@@ -119,41 +120,45 @@ export default class LincdServerBackendProvider extends BackendProvider {
    * follows its kind, see `toReadQuery`). One that carries a txId runs in its transaction: the
    * caller's own, checked against the store rules as if it were sent alone. Any refusal or
    * failure of it (a body that does not decode included) rolls the transaction back.
+   *
+   * Its query contexts are filled in first of all (see `withQueryContexts`).
    */
-  private async genericQuery<R>(
+  private genericQuery<R>(
     json: any,
     decode: (json: unknown, catalog: ShapeCatalog | undefined) => { query: any; operation: QueryOperation },
     endpoint: string,
     inTransaction: (tx: Transaction, query: any) => Promise<R>,
     direct: (query: any) => Promise<R>
-  ): Promise<R> {
-    try {
-      const { query, operation } = decode(json, await resolveQueryCatalog(json));
-      const authorize = () => authorizeGenericQuery(operation, json, query, endpoint);
-      if (!txIdOf(query)) {
-        await authorize();
-        try {
-          return await direct(query);
-        } catch (err) {
-          // A read changes nothing, however it was lost.
-          throw operation === 'select' || operation === 'ask' ? err : outcomeCallError(err);
-        }
-      }
-      assertStoresHoldTransactions();
-      return await transactions.query(
-        query,
-        transactionCaller(),
-        async () => {
-          assertStoresHoldTransactions();
+  ): Promise<R | null> {
+    return withQueryContexts(json, async (json) => {
+      try {
+        const { query, operation } = decode(json, await resolveQueryCatalog(json));
+        const authorize = () => authorizeGenericQuery(operation, json, query, endpoint);
+        if (!txIdOf(query)) {
           await authorize();
-        },
-        inTransaction
-      );
-    } catch (err) {
-      // A select whose query context is not ready did not run: it fails nothing (as in core).
-      if (!isLinkedError(err, UnresolvedContextError)) await abandonTransactionOf(json);
-      throw transactionCallError(featureCallError(err));
-    }
+          try {
+            return await direct(query);
+          } catch (err) {
+            // A read changes nothing, however it was lost.
+            throw operation === 'select' || operation === 'ask' ? err : outcomeCallError(err);
+          }
+        }
+        assertStoresHoldTransactions();
+        return await transactions.query(
+          query,
+          transactionCaller(),
+          async () => {
+            assertStoresHoldTransactions();
+            await authorize();
+          },
+          inTransaction
+        );
+      } catch (err) {
+        // A select whose query context is not ready did not run: it fails nothing (as in core).
+        if (!isLinkedError(err, UnresolvedContextError)) await abandonTransactionOf(json);
+        throw transactionCallError(featureCallError(err));
+      }
+    });
   }
 
   // ── Generic query execution ──────────────────────────────────────────────

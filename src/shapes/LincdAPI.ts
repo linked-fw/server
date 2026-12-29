@@ -17,6 +17,7 @@ import { getRpcExposureMode } from '../utils/rpcExposure.js';
 import { txIdOf } from '@_linked/core/queries/transactionQuery';
 import { ServerCallError } from '@_linked/server-utils/utils/ServerCallError';
 import { abandonTransactionOf } from '../utils/serverTransactions.js';
+import { withQueryContexts } from '../utils/receivedContexts.js';
 
 /**
  * The builder of an `/api/*` query, wrapped (a query builder is a thenable: resolving an async
@@ -54,7 +55,7 @@ async function refuseTransactionQuery(query: unknown, builder: any): Promise<voi
 }
 
 /** An error carrying an HTTP status, such as a `ServerCallError` (401/403). */
-function isStatusError(error: any): error is { status: number; message: string } {
+function isStatusError(error: any): error is { status: number; message: string; code?: string } {
   return (
     !!error &&
     typeof error.status === 'number' &&
@@ -97,7 +98,8 @@ export class LincdAPI extends Shape {
       }
     } catch (error) {
       if (!response.headersSent && isStatusError(error)) {
-        response.status(error.status).json({ error: error.message });
+        const { code } = error;
+        response.status(error.status).json({ error: error.message, ...(code ? { code } : {}) });
         return;
       }
       console.error(`Error while processing ${localMethod}:`, error);
@@ -110,24 +112,32 @@ export class LincdAPI extends Shape {
   }
 
   async post_select({ query }) {
-    const { builder, operation } = await apiRead(query);
-    await authorizeGenericQuery(operation, query, builder, 'api/select');
-    return LinkedStorage.readQuery(builder);
+    return withQueryContexts(query, async (query) => {
+      const { builder, operation } = await apiRead(query);
+      await authorizeGenericQuery(operation, query, builder, 'api/select');
+      return LinkedStorage.readQuery(builder);
+    });
   }
   async post_create({ query }) {
-    const { builder } = await apiBuilder(query);
-    await authorizeGenericQuery('create', query, builder, 'api/create');
-    return LinkedStorage.createQuery(builder);
+    return withQueryContexts(query, async (query) => {
+      const { builder } = await apiBuilder(query);
+      await authorizeGenericQuery('create', query, builder, 'api/create');
+      return LinkedStorage.createQuery(builder);
+    });
   }
   async post_update({ query }) {
-    const { builder } = await apiBuilder(query);
-    await authorizeGenericQuery('update', query, builder, 'api/update');
-    return LinkedStorage.updateQuery(builder);
+    return withQueryContexts(query, async (query) => {
+      const { builder } = await apiBuilder(query);
+      await authorizeGenericQuery('update', query, builder, 'api/update');
+      return LinkedStorage.updateQuery(builder);
+    });
   }
   async post_delete({ query }) {
-    const { builder } = await apiBuilder(query);
-    await authorizeGenericQuery('delete', query, builder, 'api/delete');
-    return LinkedStorage.deleteQuery(builder);
+    return withQueryContexts(query, async (query) => {
+      const { builder } = await apiBuilder(query);
+      await authorizeGenericQuery('delete', query, builder, 'api/delete');
+      return LinkedStorage.deleteQuery(builder);
+    });
   }
 
   async post_select_raw({ query }) {

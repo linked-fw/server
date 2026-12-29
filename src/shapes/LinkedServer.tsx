@@ -230,6 +230,7 @@ import {
   warnUndeclaredCall,
 } from '../utils/rpcExposure.js';
 import { setRawQueriesMode } from '../utils/rawQueries.js';
+import { scopeContextsToCalls } from '../utils/receivedContexts.js';
 
 //prevent errors in node.js when (s)css files are imported in js
 const isProduction = process.env.NODE_ENV === 'production';
@@ -801,6 +802,7 @@ export class LinkedServer extends Shape {
   }
 
   private async startBoot() {
+    scopeContextsToCalls();
     this.initPackage();
     // 'warn' (default) or 'enforce'; see utils/rpcExposure.
     setRpcExposureMode((this.config?.server as any)?.rpcExposure);

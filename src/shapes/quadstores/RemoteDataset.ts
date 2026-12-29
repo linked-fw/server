@@ -5,7 +5,8 @@ import { Server } from '@_linked/server-utils/utils/Server';
 import type { CallContext } from '@_linked/server-utils/utils/CallContext';
 import type { IDataset } from '@_linked/core/interfaces/IDataset';
 import type { QueryFeature } from '@_linked/core/queries/queryFeatures';
-import { fillQueryContexts } from '@_linked/core/queries/ContextRef';
+import { contextNamesIn, fillKnownQueryContexts } from '@_linked/core/queries/ContextRef';
+import { UnresolvedContextError } from '@_linked/core/queries/QueryContext';
 import { queryExtensionNames } from '@_linked/core/extensions/queryExtensions';
 import type { SelectQuery } from '@_linked/core/queries/SelectQuery';
 import type { CountQuery } from '@_linked/core/queries/CountQuery';
@@ -203,6 +204,9 @@ export const UNSUPPORTED_QUERY_FEATURE = 'unsupported-query-feature';
  * `isOutcomeUnknown` and the state of a transaction say so here too.
  */
 export const OUTCOME_UNKNOWN = 'outcome-unknown';
+
+/** The code (with status 409) of a query with a query context that has no value for this request, as when nobody is signed in. */
+export const CONTEXT_UNRESOLVED = 'query-context-unresolved';
 
 /** Mark an error the data server sent with {@link OUTCOME_UNKNOWN} for core's `isOutcomeUnknown`. */
 function withOutcome<E>(err: E): E {
@@ -422,10 +426,10 @@ export class RemoteDataset implements IDataset {
 
   // Queries serialize to DSL-JSON for the wire: the live (closed) query can't cross a call
   // as-is, so we ship `toJSON()` and the server's generic provider rehydrates it with
-  // `fromJSON()`. Query contexts are filled in on the way, with this
-  // process's value now: the server refuses a reference, whose contexts are its own. One without a
-  // value throws core's `UnresolvedContextError`, so nothing is sent: a select then answers `null`
-  // ("not ready"), a count, an ask and a write reject.
+  // `fromJSON()`. The query contexts that this process knows are filled in, and one that it knows to
+  // be nobody ends the query. The names of the others are sent, for the server to fill in for its
+  // caller. One it has no value for either is core's `UnresolvedContextError`; a select then answers
+  // `null` ("not ready").
 
   /**
    * A select, count or ask, posted to the server's one read method, `readQuery`; the server
@@ -439,7 +443,7 @@ export class RemoteDataset implements IDataset {
       case 'count':
       case 'ask': {
         const live = query as SelectQuery | CountQuery | AskQuery;
-        return this.call<ReadResult<Q>>('readQuery', await this.withReadGraphs(fillQueryContexts(live.toJSON())));
+        return this.sendQuery<ReadResult<Q>>('readQuery', live, (json) => this.withReadGraphs(json));
       }
       case 'triples':
       case 'triples_terms':
@@ -450,15 +454,15 @@ export class RemoteDataset implements IDataset {
   }
 
   async updateQuery(query: UpdateQuery): Promise<UpdateResult> {
-    return this.call('updateQuery', fillQueryContexts(query.toJSON()));
+    return this.sendQuery('updateQuery', query);
   }
 
   async createQuery(query: CreateQuery): Promise<CreateResult> {
-    return this.call('createQuery', fillQueryContexts(query.toJSON()));
+    return this.sendQuery('createQuery', query);
   }
 
   async deleteQuery(query: DeleteQuery): Promise<DeleteResponse> {
-    return this.call('deleteQuery', fillQueryContexts(query.toJSON()));
+    return this.sendQuery('deleteQuery', query);
   }
 
   /**
@@ -562,6 +566,28 @@ export class RemoteDataset implements IDataset {
     return { ...(json as Record<string, unknown>), graphs: out };
   }
 
+  /**
+   * Post `query`. The server's answer that a query context has no value is core's
+   * `UnresolvedContextError`, with the name.
+   */
+  private async sendQuery<T>(
+    method: Method,
+    query: { toJSON(): unknown },
+    prepare: (json: unknown) => unknown = (json) => json,
+  ): Promise<T> {
+    // `exec` did this already. For a store that is called directly, whose query would be sent with the names.
+    const json = await fillKnownQueryContexts(query.toJSON());
+    try {
+      return await this.call<T>(method, await prepare(json));
+    } catch (err) {
+      const { code, detail } = (err ?? {}) as { code?: unknown; detail?: string };
+      if (code !== CONTEXT_UNRESOLVED) throw err;
+      const names = [...contextNamesIn(json)];
+      const name = names.find((name) => detail?.includes(`"${name}"`)) ?? names[0];
+      throw Object.assign(new UnresolvedContextError(name), { cause: err });
+    }
+  }
+
   private call<T>(method: Method, json: unknown): Promise<T> {
     return this.callMethod<T>(method, [json]);
   }
@@ -621,6 +647,10 @@ export class RemoteDataset implements IDataset {
       // a fresh proof for every request: never cached (each has its own `jti`)
       const userHeaders = await userTokenHeadersFor(target);
       if (userHeaders) Object.assign(headers, userHeaders);
+    }
+    if (currentCallContext() && !headers[USER_TOKEN_HEADER]) {
+      // On a server the bearer stands for the server: its `user` is not the one of the running call.
+      for (const name of contextNamesIn(args)) throw new UnresolvedContextError(name);
     }
 
     let response: Response;
